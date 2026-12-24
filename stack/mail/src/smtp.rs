@@ -472,16 +472,16 @@ pub(crate) fn cleartext_auth_allowed(peer: IpAddr, allow_cleartext: bool) -> boo
 }
 
 /// The address to write into a command, for the sender or the recipient
-/// with this index. CR, LF, NUL, spaces and angle brackets could inject a
-/// new SMTP command and are refused, also where an address may have them,
-/// in quotes. The rest has to be an address, and what is returned is made
-/// of its parts.
+/// with this index. ASCII control bytes other than HTAB (which `Mailbox::parse`
+/// trims at the edges), spaces and angle brackets could inject a new SMTP
+/// command and are refused, also where an address may have them, in quotes.
+/// The rest has to be an address, and what is returned is made of its parts.
 fn check_address(recipient: Option<usize>, address: &str) -> Result<String, Error> {
     if address.is_empty() {
         return Err(Error::BadRequest("an address is empty"));
     }
     for c in address.chars() {
-        if matches!(c, '\r' | '\n' | ' ' | '<' | '>' | '\0') {
+        if (c.is_ascii_control() && c != '\t') || matches!(c, ' ' | '<' | '>') {
             return Err(Error::BadRequest(match recipient {
                 None => "the sender address contains a character that could inject a command",
                 Some(_) => "a recipient address contains a character that could inject a command",

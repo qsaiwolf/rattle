@@ -66,6 +66,7 @@ pub fn ssl_request() -> [u8; 8] {
 
 /// `SASLInitialResponse`: the mechanism and the first message.
 pub fn sasl_initial(mechanism: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
+    check_text(mechanism, "the SASL mechanism has a NUL byte")?;
     let mut out = Vec::new();
     message(&mut out, Some(b'p'), |b| {
         cstr(b, mechanism);

@@ -287,27 +287,27 @@ impl Message {
     }
 }
 
-/// Refuses CR, LF and NUL in a header value: they could inject a new
-/// header.
+/// Refuses ASCII control bytes other than HTAB in a header value: CR, LF,
+/// NUL and other controls could inject or corrupt headers.
 fn check_header_value(name: &'static str, value: &str) -> Result<(), Error> {
     if value.is_empty() {
         return Err(Error::Empty(name));
     }
     for c in value.chars() {
-        if matches!(c, '\r' | '\n' | '\0') {
+        if c.is_ascii_control() && c != '\t' {
             return Err(Error::HeaderInjection(name));
         }
     }
     Ok(())
 }
 
-/// Refuses CR, LF and NUL in an attachment field: they are written into
-/// MIME headers and could inject a new header. The content type is also
-/// refused `"` and `\`, because it is written as an unquoted token; a
-/// filename may contain them (they are escaped when written).
+/// Refuses ASCII control bytes other than HTAB in an attachment field: they
+/// are written into MIME headers and could inject or corrupt a header. The
+/// content type is also refused `"` and `\`, because it is written as an
+/// unquoted token; a filename may contain them (they are escaped when written).
 fn check_attachment_field(name: &'static str, value: &str, unquoted: bool) -> Result<(), Error> {
     for c in value.chars() {
-        if matches!(c, '\r' | '\n' | '\0') || (unquoted && matches!(c, '"' | '\\')) {
+        if (c.is_ascii_control() && c != '\t') || (unquoted && matches!(c, '"' | '\\')) {
             return Err(Error::HeaderInjection(name));
         }
     }

@@ -402,8 +402,9 @@ fn the_formula_guard_prefixes_dangerous_fields() {
     assert_eq!(writer.record(&["-1"]), "'-1\r\n");
     assert_eq!(writer.record(&["@sum"]), "'@sum\r\n");
     assert_eq!(writer.record(&["\ttab"]), "'\ttab\r\n");
-    // A field starting with CR is quoted (it contains CR) after the prefix.
+    // A field starting with CR or LF is quoted after the prefix.
     assert_eq!(writer.record(&["\ra"]), "\"'\ra\"\r\n");
+    assert_eq!(writer.record(&["\na"]), "\"'\na\"\r\n");
     // = not at the start, and safe fields, are unchanged.
     assert_eq!(writer.record(&["a=b"]), "a=b\r\n");
     assert_eq!(writer.record(&["hello"]), "hello\r\n");

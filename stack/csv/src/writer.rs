@@ -6,7 +6,7 @@
 //! off, a record written by `Writer::record` is read back by `Reader` as
 //! the same fields; a field that contains the delimiter, a `"`, CR or LF, or starts with U+FEFF,
 //! is enclosed in double quotes, with each `"` doubled; with the formula
-//! guard on, a field that starts with `=`, `+`, `-`, `@`, tab or CR is
+//! guard on, a field that starts with `=`, `+`, `-`, `@`, tab, CR or LF is
 //! prefixed with a `'`, which the reader then sees as part of the field,
 //! so a spreadsheet shows it as text and not as a formula. The guard looks
 //! at the start of each field as this writer's delimiter splits them: a
@@ -32,7 +32,7 @@ impl Writer {
     }
 
     /// Turn the spreadsheet formula guard on or off. When on, a field
-    /// whose first character is `=`, `+`, `-`, `@`, tab or CR is prefixed
+    /// whose first character is `=`, `+`, `-`, `@`, tab, CR or LF is prefixed
     /// with a `'`, which a spreadsheet reads as text rather than a formula.
     pub fn with_formula_guard(mut self, on: bool) -> Writer {
         self.guard_formulas = on;
@@ -89,5 +89,5 @@ impl Writer {
 
 /// Does `field` start with a character a spreadsheet evaluates as a formula?
 fn starts_formula(field: &str) -> bool {
-    matches!(field.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r'))
+    matches!(field.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r' | '\n'))
 }

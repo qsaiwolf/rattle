@@ -144,7 +144,15 @@ fn a_simple_message_has_the_required_headers() {
 
 #[test]
 fn header_injection_is_refused() {
-    for bad in ["evil\r\nBcc: victim@example.com", "evil\nBcc: victim@example.com", "evil\0Bcc: x"] {
+    for bad in [
+        "evil\r\nBcc: victim@example.com",
+        "evil\nBcc: victim@example.com",
+        "evil\0Bcc: x",
+        "evil\u{1}Bcc: x",
+        "evil\u{b}Bcc: x",
+        "evil\u{c}Bcc: x",
+        "evil\u{7f}Bcc: x",
+    ] {
         let mut msg = basic_message();
         msg.subject = bad.to_string();
         assert!(msg.build().is_err(), "subject {:?} was not refused", bad);
@@ -224,7 +232,7 @@ fn a_single_text_part_in_mixed_keeps_its_exact_content() {
 
 #[test]
 fn attachment_fields_cannot_inject_headers() {
-    for bad in ["a.txt\"\r\nBcc: victim@example.com", "a.txt\nBcc: x", "a\0.txt"] {
+    for bad in ["a.txt\"\r\nBcc: victim@example.com", "a.txt\nBcc: x", "a\0.txt", "a\u{b}.txt", "a\u{7f}.txt"] {
         let mut msg = basic_message();
         msg.attachments.push(Attachment {
             filename: bad.to_string(),
@@ -233,13 +241,15 @@ fn attachment_fields_cannot_inject_headers() {
         });
         assert!(msg.build().is_err(), "filename {:?} was not refused", bad);
     }
-    let mut msg = basic_message();
-    msg.attachments.push(Attachment {
-        filename: "a.txt".to_string(),
-        content_type: "text/plain\"\r\nBcc: victim@example.com".to_string(),
-        data: b"x".to_vec(),
-    });
-    assert!(msg.build().is_err(), "content type was not refused");
+    for bad in ["text/plain\"\r\nBcc: victim@example.com", "text/plain\nBcc: x", "text/plain\0", "text/plain\u{b}", "text/plain\u{7f}"] {
+        let mut msg = basic_message();
+        msg.attachments.push(Attachment {
+            filename: "a.txt".to_string(),
+            content_type: bad.to_string(),
+            data: b"x".to_vec(),
+        });
+        assert!(msg.build().is_err(), "content type {:?} was not refused", bad);
+    }
 }
 
 #[test]
@@ -458,6 +468,16 @@ fn a_boundary_collision_with_23_underscores_stays_within_70_characters() {
     // One underscore more than these would make 71 characters.
     let data = format!("{prefix}{}", "_".repeat(23));
     assert_eq!(boundary_beside(&[data]), format!("{prefix}0000000000000000"));
+}
+
+#[test]
+fn default_message_id_ignores_angle_brackets_in_quoted_display_name() {
+    let mut msg = basic_message();
+    msg.from = "\"a<b@evil.tld>\" <alice@example.com>".to_string();
+    let text = String::from_utf8(msg.build().unwrap()).unwrap();
+    let id = text.lines().find(|l| l.starts_with("Message-ID: <")).unwrap_or_default();
+    assert!(id.ends_with("@example.com>"), "got: {id}");
+    assert!(!id.contains("evil.tld"), "got: {id}");
 }
 
 #[test]
@@ -990,10 +1010,13 @@ fn addresses_with_injection_characters_are_refused() {
     let (addr, _handle) = fake_server("220 ready", vec!["250 hello"]);
     let port = addr.port();
     let mut client = Client::connect("127.0.0.1", port, Options::default()).unwrap();
-    for bad in ["a@b.c\r\nRCPT TO:<evil@x.y>", "a b@c.d", "a<b>@c.d", "a@b.c\n", "a\r@b.c", "a\0@b.c"] {
+    for bad in ["a@b.c\r\nRCPT TO:<evil@x.y>", "a b@c.d", "a<b>@c.d", "a@b.c\n", "a\r@b.c", "a\0@b.c", "a\u{b}b@c.d", "a\u{7f}b@c.d"] {
         let result = client.send(bad, &["good@example.com".to_string()], b"test");
         assert!(matches!(result, Err(SmtpError::BadRequest(_))), "address {bad:?}: {result:?}");
     }
+    // Interior HTAB is rejected by the address parser (edge HTAB is trimmed by `Mailbox::parse`).
+    let tab_res = client.send("a\tb@c.d", &["good@example.com".to_string()], b"test");
+    assert!(matches!(tab_res, Err(SmtpError::Address { .. })), "interior tab: {tab_res:?}");
     for bad in ["bad\r\naddress", "has space", "<angle>"] {
         let result = client.send("good@example.com", &[bad.to_string()], b"test");
         assert!(matches!(result, Err(SmtpError::BadRequest(_))), "recipient {bad:?}: {result:?}");
