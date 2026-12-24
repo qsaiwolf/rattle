@@ -1,0 +1,175 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal WASI 0.3 / `wit/http-guard.wit` boundary specification (`openrattle:core@0.1.0`)
+-- for core wasm32 (rfcs/0076-wasm-target.md, #20).
+--
+-- Proves (0 holes, 0 axioms):
+--   1. `guardHeadTooLarge`    : oversized headers always return `parseErr headerTooLarge`
+--   2. `guardHeadControlByte` : non-HTAB control bytes always return `parseErr controlByte`
+--   3. `guardHeadAmbiguous`   : conflicting CL + TE always return `parseErr ambiguousFraming`
+--   4. `guardHeadOkBounds`    : any accepted `ParsedHead` has in-bounds zero-copy spans
+--   5. `handleStreamOkEq`     : `handleStream` succeeds iff received bytes equal expected length
+--   6. `handleStreamMismatch` : byte-count mismatch always fails with `malformed`
+
+from std.Bool use Bool, cond, false, true, false≢true, ◌&&◌
+from std.Nat use ℕ, zero, suc
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from WasmCore.Leb128 use leNat
+from WasmCore.Types use addNat, eqNat, andLeft, andRight
+
+-- Zero-copy slice bounds inside the caller-supplied header buffer.
+pub record Span : Type 0 where
+  offset : ℕ
+  len : ℕ
+
+-- Validated HTTP/1.1 head metadata matching `wit/http-guard.wit`.
+pub record ParsedHead : Type 0 where
+  method : Span
+  target : Span
+  hasCL : Bool
+  hasTE : Bool
+  bodyOffset : ℕ
+
+-- Exact error enum matching `wit/http-guard.wit`.
+pub data ParseError : Type 0 where
+  malformed headerTooLarge controlByte ambiguousFraming incomplete : ParseError
+
+pub data HeadResult : Type 0 where
+  parseOk : ParsedHead → HeadResult
+  parseErr : ParseError → HeadResult
+
+pub data StreamResult : Type 0 where
+  streamOk : ℕ → StreamResult
+  streamErr : ParseError → StreamResult
+
+-- Bounds check ensuring `offset + len <= rawLen`.
+abbrev pub validSpan : ℕ → Span → Bool
+validSpan rawLen s = leNat (addNat s.offset s.len) rawLen
+
+-- Check whether a parsed head has valid zero-copy spans inside `rawLen`.
+abbrev pub validHeadSpans : ℕ → ParsedHead → Bool
+validHeadSpans rawLen h =
+  validSpan rawLen h.method && (validSpan rawLen h.target && leNat h.bodyOffset rawLen)
+
+-- Pure `parse-head` boundary guard matching `http-guard.wit`.
+-- Checks: header size -> control bytes -> ambiguous CL+TE -> zero-copy span bounds.
+abbrev pub guardHead : ℕ → Bool → Bool → ParsedHead → HeadResult
+guardHead rawLen tooLarge hasControl h =
+  cond tooLarge
+    (parseErr headerTooLarge)
+    (cond hasControl
+      (parseErr controlByte)
+      (cond (h.hasCL && h.hasTE)
+        (parseErr ambiguousFraming)
+        (cond (validHeadSpans rawLen h)
+          (parseOk h)
+          (parseErr malformed))))
+
+-- Pure `handle-stream` framing check matching `http-guard.wit`.
+abbrev pub handleStream : ℕ → ℕ → StreamResult
+handleStream got expected =
+  cond (eqNat got expected) (streamOk got) (streamErr malformed)
+
+-- Discrimination helpers.
+hrCode : HeadResult → Type 0
+hrCode (parseOk _) = Unit
+hrCode (parseErr _) = ⊥
+
+err≢ok : {e : ParseError} → {h : ParsedHead} → parseErr e ≡ parseOk h → ⊥
+unfolding hrCode
+err≢ok q = subst hrCode (sym q) tt
+
+headOf : ParsedHead → HeadResult → ParsedHead
+headOf d (parseErr _) = d
+headOf _ (parseOk h) = h
+
+okHeadInj : {h1 h2 : ParsedHead} → parseOk h1 ≡ parseOk h2 → h1 ≡ h2
+unfolding headOf
+okHeadInj {h1 = h1} q = ap (headOf h1) q
+
+srCode : StreamResult → Type 0
+srCode (streamOk _) = Unit
+srCode (streamErr _) = ⊥
+
+sErr≢ok : {e : ParseError} → {n : ℕ} → streamErr e ≡ streamOk n → ⊥
+unfolding srCode
+sErr≢ok q = subst srCode (sym q) tt
+
+gotOf : StreamResult → ℕ
+gotOf (streamOk n) = n
+gotOf (streamErr _) = zero
+
+sOkInj : {a b : ℕ} → streamOk a ≡ streamOk b → a ≡ b
+unfolding gotOf
+sOkInj q = ap gotOf q
+
+eqNatSound : (a b : ℕ) → eqNat a b ≡ true → a ≡ b
+eqNatSound zero zero _ = refl
+eqNatSound zero (suc _) p = absurd (false≢true p)
+eqNatSound (suc _) zero p = absurd (false≢true p)
+eqNatSound (suc a) (suc b) p = ap suc (eqNatSound a b p)
+
+-- Theorem 1: Oversized headers are always rejected with `headerTooLarge`.
+pub guardHeadTooLarge : (rawLen : ℕ) → (hasControl : Bool) → (h : ParsedHead) →
+  guardHead rawLen true hasControl h ≡ parseErr headerTooLarge
+guardHeadTooLarge _ _ _ = refl
+
+-- Theorem 2: Headers with non-HTAB control bytes are rejected with `controlByte`.
+pub guardHeadControlByte : (rawLen : ℕ) → (h : ParsedHead) →
+  guardHead rawLen false true h ≡ parseErr controlByte
+guardHeadControlByte _ _ = refl
+
+-- Theorem 3: Conflicting Content-Length + Transfer-Encoding is rejected as `ambiguousFraming`.
+pub guardHeadAmbiguous : (rawLen : ℕ) → (h : ParsedHead) →
+  h.hasCL ≡ true → h.hasTE ≡ true →
+  guardHead rawLen false false h ≡ parseErr ambiguousFraming
+guardHeadAmbiguous rawLen h hcl hte =
+  subst (λ c . cond (c && h.hasTE) (parseErr ambiguousFraming) (cond (validHeadSpans rawLen h) (parseOk h) (parseErr malformed)) ≡ parseErr ambiguousFraming)
+    (sym hcl)
+    (subst (λ t . cond (true && t) (parseErr ambiguousFraming) (cond (validHeadSpans rawLen h) (parseOk h) (parseErr malformed)) ≡ parseErr ambiguousFraming)
+      (sym hte) refl)
+
+-- Theorem 4: Any accepted `ParsedHead` satisfies zero-copy bounds on `method`, `target`, and `bodyOffset`.
+pub guardHeadOkBounds : (rawLen : ℕ) → (tooLarge hasControl : Bool) → (h hOut : ParsedHead) →
+  guardHead rawLen tooLarge hasControl h ≡ parseOk hOut →
+  (validSpan rawLen hOut.method ≡ true) × (validSpan rawLen hOut.target ≡ true) × (leNat hOut.bodyOffset rawLen ≡ true)
+guardHeadOkBounds _ true _ _ _ p = absurd (err≢ok p)
+guardHeadOkBounds _ false true _ _ p = absurd (err≢ok p)
+guardHeadOkBounds rawLen false false h hOut p =
+  goAmbig (h.hasCL && h.hasTE) p
+  where
+    extractSpans : (b : Bool) →
+      validHeadSpans rawLen h ≡ b →
+      cond b (parseOk h) (parseErr malformed) ≡ parseOk hOut →
+      (validSpan rawLen hOut.method ≡ true) × (validSpan rawLen hOut.target ≡ true) × (leNat hOut.bodyOffset rawLen ≡ true)
+    extractSpans false _ q = absurd (err≢ok q)
+    extractSpans true eb q =
+      let eqh : h ≡ hOut = okHeadInj q in
+      let allTrue : validHeadSpans rawLen hOut ≡ true = subst (λ x . validHeadSpans rawLen x ≡ true) eqh eb in
+      (andLeft _ _ allTrue, andLeft _ _ (andRight _ _ allTrue), andRight _ _ (andRight _ _ allTrue))
+
+    goAmbig : (amb : Bool) →
+      cond amb (parseErr ambiguousFraming) (cond (validHeadSpans rawLen h) (parseOk h) (parseErr malformed)) ≡ parseOk hOut →
+      (validSpan rawLen hOut.method ≡ true) × (validSpan rawLen hOut.target ≡ true) × (leNat hOut.bodyOffset rawLen ≡ true)
+    goAmbig true q = absurd (err≢ok q)
+    goAmbig false q = extractSpans (validHeadSpans rawLen h) refl q
+
+-- Theorem 5: `handleStream` succeeds only when received byte count equals expected length.
+pub handleStreamOkEq : (got expected n : ℕ) →
+  handleStream got expected ≡ streamOk n → (got ≡ expected) × (n ≡ expected)
+handleStreamOkEq got expected n p = go (eqNat got expected) refl p
+  where
+    go : (b : Bool) → eqNat got expected ≡ b →
+      cond b (streamOk got) (streamErr malformed) ≡ streamOk n →
+      (got ≡ expected) × (n ≡ expected)
+    go false _ q = absurd (sErr≢ok q)
+    go true eb q =
+      let ge : got ≡ expected = eqNatSound got expected eb in
+      let gn : got ≡ n = sOkInj q in
+      (ge, sym gn ∙ ge)
+
+-- Theorem 6: Mismatched stream length always returns `streamErr malformed`.
+pub handleStreamMismatch : (got expected : ℕ) →
+  eqNat got expected ≡ false → handleStream got expected ≡ streamErr malformed
+handleStreamMismatch got expected neq =
+  subst (λ b . cond b (streamOk got) (streamErr malformed) ≡ streamErr malformed) (sym neq) refl

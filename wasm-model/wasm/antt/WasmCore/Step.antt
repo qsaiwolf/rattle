@@ -1,0 +1,53 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Executable small-step operational semantics for the core wasm32 subset.
+
+from std.List use List, [], ◌∷◌
+from std.Nat use ℕ, zero, suc
+from WasmCore.Types use Instr, Instrs, Val, addNat, boolToI32, drop, eqNat, eqzNat, i32Add, i32Const, i32Eq, i32Eqz, i32Mul, i32Sub, i64Add, i64Const, i64Eqz, icons, ifElse, inil, mulNat, nop, select, subNat, v32, v64
+
+pub data ExecResult : Type 0 where
+  ok : List Val → ExecResult
+  stuck : ExecResult
+
+abbrev pub selectVal : ℕ → Val → Val → Val
+selectVal zero _ v2 = v2
+selectVal (suc _) v1 _ = v1
+
+abbrev pub bindExec : ExecResult → (List Val → ExecResult) → ExecResult
+bindExec stuck _ = stuck
+bindExec (ok vs) f = f vs
+
+abbrev pub pickBranch : ℕ → ExecResult → ExecResult → ExecResult
+pickBranch zero _ elRes = elRes
+pickBranch (suc _) thRes _ = thRes
+
+unfoldable mutual
+  pub stepInstr : Instr → List Val → ExecResult
+  stepInstr nop vs = ok vs
+  stepInstr drop [] = stuck
+  stepInstr drop (_ ∷ rest) = ok rest
+  stepInstr (i32Const n) vs = ok (v32 n ∷ vs)
+  stepInstr (i64Const n) vs = ok (v64 n ∷ vs)
+  stepInstr i32Add (v32 b ∷ v32 a ∷ rest) = ok (v32 (addNat a b) ∷ rest)
+  stepInstr i32Add _ = stuck
+  stepInstr i32Sub (v32 b ∷ v32 a ∷ rest) = ok (v32 (subNat a b) ∷ rest)
+  stepInstr i32Sub _ = stuck
+  stepInstr i32Mul (v32 b ∷ v32 a ∷ rest) = ok (v32 (mulNat a b) ∷ rest)
+  stepInstr i32Mul _ = stuck
+  stepInstr i32Eqz (v32 a ∷ rest) = ok (v32 (eqzNat a) ∷ rest)
+  stepInstr i32Eqz _ = stuck
+  stepInstr i32Eq (v32 b ∷ v32 a ∷ rest) = ok (v32 (boolToI32 (eqNat a b)) ∷ rest)
+  stepInstr i32Eq _ = stuck
+  stepInstr i64Add (v64 b ∷ v64 a ∷ rest) = ok (v64 (addNat a b) ∷ rest)
+  stepInstr i64Add _ = stuck
+  stepInstr i64Eqz (v64 a ∷ rest) = ok (v32 (eqzNat a) ∷ rest)
+  stepInstr i64Eqz _ = stuck
+  stepInstr select (v32 c ∷ v2 ∷ v1 ∷ rest) = ok (selectVal c v1 v2 ∷ rest)
+  stepInstr select _ = stuck
+  stepInstr (ifElse th el) (v32 c ∷ rest) = pickBranch c (runSeq th rest) (runSeq el rest)
+  stepInstr (ifElse _ _) _ = stuck
+
+  pub runSeq : Instrs → List Val → ExecResult
+  runSeq inil vs = ok vs
+  runSeq (icons i is) vs = bindExec (stepInstr i vs) (λ vs1 . runSeq is vs1)

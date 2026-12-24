@@ -1,0 +1,146 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Verified function call frame isolation, argument typing, and fuel-bounded
+-- recursion termination for core wasm32 (rfcs/0076-wasm-target.md, #20; §4.4.8).
+--
+-- Proves (0 holes, 0 axioms):
+--   1. `callZeroFuelExhausts`       : zero call-depth fuel terminates with `callExhausted`
+--   2. `callEmptyStackTraps`       : calling a function expecting >=1 arg on empty stack traps
+--   3. `callIsolatesCallerStack`   : callee receives only its args and caller's tail is preserved
+--   4. `callCalleeTrapPropagates`  : a trapping callee propagates `callTrap`
+--   5. `callCalleeExhaustPropag`   : an exhausted callee propagates `callExhausted`
+--   6. `splitAppendExact`          : `splitArgs` recovers exact `(args, rest)` from `args ++ rest`
+--   7. `checkTypesSound`           : `checkArgTypes vs ts ≡ true` guarantees `StackTyped vs ts`
+
+from std.Bool use Bool, cond, false, true, false≢true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Nat use ℕ, zero, suc
+from std.Path use refl, ◌≡◌
+from WasmCore.Types use StackTyped, Val, ValType, andLeft, andRight, eqValType, eqValTypeRefl, eqValTypeSound, stCons, stNil, typeOf
+
+pub data SplitRes : Type 0 where
+  splitOk : List Val → List Val → SplitRes
+  splitUnderflow : SplitRes
+
+pub data CallRes : Type 0 where
+  callOk : List Val → CallRes
+  callTrap : CallRes
+  callExhausted : CallRes
+  callTypeErr : CallRes
+
+abbrev pub appendVals : List Val → List Val → List Val
+appendVals [] ys = ys
+appendVals (x ∷ xs) ys = x ∷ appendVals xs ys
+
+abbrev pub typesOf : List Val → List ValType
+typesOf [] = []
+typesOf (v ∷ vs) = typeOf v ∷ typesOf vs
+
+-- Pop one value per declared parameter type from the caller's stack.
+abbrev pub splitArgs : List ValType → List Val → SplitRes
+splitArgs [] stack = splitOk [] stack
+splitArgs (_ ∷ _) [] = splitUnderflow
+splitArgs (_ ∷ ts) (v ∷ vs) =
+  elim (splitArgs ts vs) [
+    splitUnderflow ↦ splitUnderflow
+  | splitOk args rest ↦ splitOk (v ∷ args) rest
+  ]
+
+abbrev pub checkArgTypes : List Val → List ValType → Bool
+checkArgTypes [] [] = true
+checkArgTypes (v ∷ vs) (t ∷ ts) = eqValType (typeOf v) t && checkArgTypes vs ts
+checkArgTypes [] (_ ∷ _) = false
+checkArgTypes (_ ∷ _) [] = false
+
+-- Execute a callee under explicit call-depth `fuel` with strict stack isolation:
+-- the callee only ever sees its popped `args`, never the caller's `rest`.
+abbrev pub execCall : ℕ → List ValType → (List Val → CallRes) → List Val → CallRes
+execCall zero _ _ _ = callExhausted
+execCall (suc _) params callee stack =
+  elim (splitArgs params stack) [
+    splitUnderflow ↦ callTrap
+  | splitOk args rest ↦
+      cond (checkArgTypes args params)
+        (elim (callee args) [
+          callOk rets ↦ callOk (appendVals rets rest)
+        | callTrap ↦ callTrap
+        | callExhausted ↦ callExhausted
+        | callTypeErr ↦ callTypeErr
+        ])
+        callTypeErr
+  ]
+
+-- Theorem 1: zero call-depth fuel terminates with `callExhausted`.
+pub callZeroFuelExhausts : (params : List ValType) → (callee : List Val → CallRes) →
+  (stack : List Val) → execCall zero params callee stack ≡ callExhausted
+callZeroFuelExhausts _ _ _ = refl
+
+-- Theorem 2: calling a function expecting at least one argument on an empty stack traps.
+pub callEmptyStackTraps : (fuel : ℕ) → (t : ValType) → (ts : List ValType) →
+  (callee : List Val → CallRes) → execCall (suc fuel) (t ∷ ts) callee [] ≡ callTrap
+callEmptyStackTraps _ _ _ _ = refl
+
+-- Theorem 3: callee executes strictly on `args`, and caller's remaining stack `rest` is intact.
+pub callIsolatesCallerStack : (fuel : ℕ) → (params : List ValType) →
+  (callee : List Val → CallRes) → (stack args rest rets : List Val) →
+  splitArgs params stack ≡ splitOk args rest →
+  checkArgTypes args params ≡ true →
+  callee args ≡ callOk rets →
+  execCall (suc fuel) params callee stack ≡ callOk (appendVals rets rest)
+callIsolatesCallerStack fuel params callee stack args rest rets hSplit hTypes hCall =
+  rw (hSplit, hTypes, hCall) refl
+
+-- Theorem 4: a trapping callee propagates `callTrap`.
+pub callCalleeTrapPropagates : (fuel : ℕ) → (params : List ValType) →
+  (callee : List Val → CallRes) → (stack args rest : List Val) →
+  splitArgs params stack ≡ splitOk args rest →
+  checkArgTypes args params ≡ true →
+  callee args ≡ callTrap →
+  execCall (suc fuel) params callee stack ≡ callTrap
+callCalleeTrapPropagates fuel params callee stack args rest hSplit hTypes hCall =
+  rw (hSplit, hTypes, hCall) refl
+
+-- Theorem 5: an exhausted callee propagates `callExhausted`.
+pub callCalleeExhaustPropag : (fuel : ℕ) → (params : List ValType) →
+  (callee : List Val → CallRes) → (stack args rest : List Val) →
+  splitArgs params stack ≡ splitOk args rest →
+  checkArgTypes args params ≡ true →
+  callee args ≡ callExhausted →
+  execCall (suc fuel) params callee stack ≡ callExhausted
+callCalleeExhaustPropag fuel params callee stack args rest hSplit hTypes hCall =
+  rw (hSplit, hTypes, hCall) refl
+
+-- Theorem 6: `splitArgs` recovers exact `(args, rest)` from `appendVals args rest`.
+pub splitAppendExact : (args rest : List Val) →
+  splitArgs (typesOf args) (appendVals args rest) ≡ splitOk args rest
+splitAppendExact [] _ = refl
+splitAppendExact (v ∷ vs) rest =
+  let ih = splitAppendExact vs rest in
+  rw ih refl
+
+-- Theorem 7: passing `checkArgTypes` guarantees inductive `StackTyped` proof.
+pub checkTypesSound : (vs : List Val) → (ts : List ValType) →
+  checkArgTypes vs ts ≡ true → StackTyped vs ts
+checkTypesSound [] [] _ = stNil
+checkTypesSound [] (_ ∷ _) p = absurd (false≢true p)
+checkTypesSound (_ ∷ _) [] p = absurd (false≢true p)
+checkTypesSound (v ∷ vs) (t ∷ ts) p =
+  let ht : typeOf v ≡ t = eqValTypeSound (typeOf v) t (andLeft (eqValType (typeOf v) t) (checkArgTypes vs ts) p) in
+  let hts : StackTyped vs ts = checkTypesSound vs ts (andRight (eqValType (typeOf v) t) (checkArgTypes vs ts) p) in
+  stCons ht hts
+
+-- Bonus sanity theorem: `checkArgTypes vs (typesOf vs)` is always `true`.
+pub checkTypesRefl : (vs : List Val) → checkArgTypes vs (typesOf vs) ≡ true
+checkTypesRefl [] = refl
+checkTypesRefl (v ∷ vs) =
+  rw (eqValTypeRefl (typeOf v), checkTypesRefl vs) refl
+
+-- Theorem 8: a `callTypeErr` from callee propagates cleanly without clobbering caller stack.
+pub callCalleeTypeErrPropag : (fuel : ℕ) → (params : List ValType) →
+  (callee : List Val → CallRes) → (stack args rest : List Val) →
+  splitArgs params stack ≡ splitOk args rest →
+  checkArgTypes args params ≡ true →
+  callee args ≡ callTypeErr →
+  execCall (suc fuel) params callee stack ≡ callTypeErr
+callCalleeTypeErrPropag fuel params callee stack args rest hSplit hTypes hCall =
+  rw (hSplit, hTypes, hCall) refl

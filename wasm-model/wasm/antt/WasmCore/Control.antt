@@ -1,0 +1,81 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Structured loop/block/br/brIf execution model with fuel-bounded termination
+-- for core wasm32 (rfcs/0076-wasm-target.md, #20).
+--
+-- Proves (0 holes, 0 axioms):
+--   1. `brAlwaysExits`       : `br k` always produces a structured branch signal
+--   2. `brIfZeroFallsThrough`: `br_if k` with condition 0 continues normally
+--   3. `brIfSucBranches`     : `br_if k` with non-zero condition exits to label k
+--   4. `loopOutOfFuelTraps`  : running a loop with zero fuel terminates with explicit `outOfFuel`
+--   5. `blockCatchesBr0`     : a `block` catches `br 0` and restores normal execution
+--   6. `blockPropagatesBrSuc`: a `block` decrements and propagates `br (suc k)` outward
+
+from std.List use List, ◌∷◌
+from std.Nat use ℕ, zero, suc
+from std.Path use refl, ◌≡◌
+from WasmCore.Types use Val, v32
+
+-- Structured control-flow outcome (W3C Wasm spec §4.4.8).
+pub data CfResult : Type 0 where
+  cfOk : List Val → CfResult
+  cfBr : ℕ → List Val → CfResult
+  cfOutOfFuel : CfResult
+  cfStuck : CfResult
+
+-- Unconditional branch targeting enclosing label `k`.
+abbrev pub stepBr : ℕ → List Val → CfResult
+stepBr k vs = cfBr k vs
+
+-- Conditional branch `br_if k`: pops an i32 condition; branches if non-zero.
+abbrev pub stepBrIf : ℕ → List Val → CfResult
+stepBrIf _ (v32 zero ∷ rest) = cfOk rest
+stepBrIf k (v32 (suc _) ∷ rest) = cfBr k rest
+stepBrIf _ _ = cfStuck
+
+-- Label exit handler for `block`: catches `br 0`, decrements outer `br (suc k)`.
+abbrev pub catchBlock : CfResult → CfResult
+catchBlock (cfOk vs) = cfOk vs
+catchBlock (cfBr zero vs) = cfOk vs
+catchBlock (cfBr (suc k) vs) = cfBr k vs
+catchBlock cfOutOfFuel = cfOutOfFuel
+catchBlock cfStuck = cfStuck
+
+-- Continuation handler for one iteration of a `loop`.
+abbrev pub handleLoop : (List Val → CfResult) → CfResult → CfResult
+handleLoop _ (cfOk vs') = cfOk vs'
+handleLoop cont (cfBr zero vs') = cont vs'
+handleLoop _ (cfBr (suc k) vs') = cfBr k vs'
+handleLoop _ cfOutOfFuel = cfOutOfFuel
+handleLoop _ cfStuck = cfStuck
+
+-- Fuel-bounded `loop` runner: invokes `body` on each iteration until normal exit,
+-- outer branch, stuck, or fuel exhaustion.
+abbrev pub runLoop : ℕ → (List Val → CfResult) → List Val → CfResult
+runLoop zero _ _ = cfOutOfFuel
+runLoop (suc fuel) body vs = handleLoop (λ vs' . runLoop fuel body vs') (body vs)
+
+-- Theorem 1: `br k` always yields `cfBr k vs`.
+pub brAlwaysExits : (k : ℕ) → (vs : List Val) → stepBr k vs ≡ cfBr k vs
+brAlwaysExits _ _ = refl
+
+-- Theorem 2: `br_if k` with condition 0 falls through cleanly.
+pub brIfZeroFallsThrough : (k : ℕ) → (vs : List Val) → stepBrIf k (v32 zero ∷ vs) ≡ cfOk vs
+brIfZeroFallsThrough _ _ = refl
+
+-- Theorem 3: `br_if k` with non-zero condition branches to label `k`.
+pub brIfSucBranches : (k n : ℕ) → (vs : List Val) → stepBrIf k (v32 (suc n) ∷ vs) ≡ cfBr k vs
+brIfSucBranches _ _ _ = refl
+
+-- Theorem 4: `block` catches `br 0` and converts it to normal exit.
+pub blockCatchesBr0 : (vs : List Val) → catchBlock (cfBr zero vs) ≡ cfOk vs
+blockCatchesBr0 _ = refl
+
+-- Theorem 5: `block` decrements outer branch depth by 1.
+pub blockPropagatesBrSuc : (k : ℕ) → (vs : List Val) → catchBlock (cfBr (suc k) vs) ≡ cfBr k vs
+blockPropagatesBrSuc _ _ = refl
+
+-- Theorem 6: `runLoop` with zero fuel terminates explicitly with `cfOutOfFuel`.
+pub loopOutOfFuelTraps : (body : List Val → CfResult) → (vs : List Val) →
+  runLoop zero body vs ≡ cfOutOfFuel
+loopOutOfFuelTraps _ _ = refl

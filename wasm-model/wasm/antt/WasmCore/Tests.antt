@@ -1,0 +1,86 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Validated and rejected wasm32 instruction sequence proofs (rfcs/0076-wasm-target.md, #20).
+
+from std.List use [], ◌∷◌
+from std.Nat use ℕ, zero, suc
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from WasmCore.Types use Instrs, drop, i32, i32Add, i32Const, i32Mul, i64Const, icons, ifElse, inil, v32
+from WasmCore.Validate use checkInstr, checkSeq
+from WasmCore.Step use ok, runSeq, stepInstr
+
+abbrev pub n1 : ℕ
+n1 = suc zero
+abbrev pub n2 : ℕ
+n2 = suc n1
+abbrev pub n3 : ℕ
+n3 = suc n2
+abbrev pub n5 : ℕ
+n5 = suc (suc n3)
+abbrev pub n6 : ℕ
+n6 = suc n5
+abbrev pub n7 : ℕ
+n7 = suc n6
+
+-- Program 1: (i32.const 3; i32.const 2; i32.add) : [] -> [i32], yields [v32 5]
+abbrev pub progAdd : Instrs
+progAdd = icons (i32Const n3) (icons (i32Const n2) (icons i32Add inil))
+
+pub progAddValid : checkSeq progAdd [] ≡ some (i32 ∷ [])
+unfolding checkSeq checkInstr
+progAddValid = refl
+
+pub progAddRuns : runSeq progAdd [] ≡ ok (v32 n5 ∷ [])
+unfolding runSeq stepInstr
+progAddRuns = refl
+
+-- Program 2: double(3) = 3 * 2 = 6
+abbrev pub progDouble3 : Instrs
+progDouble3 = icons (i32Const n3) (icons (i32Const n2) (icons i32Mul inil))
+
+pub progDouble3Valid : checkSeq progDouble3 [] ≡ some (i32 ∷ [])
+unfolding checkSeq checkInstr
+progDouble3Valid = refl
+
+pub progDouble3Runs : runSeq progDouble3 [] ≡ ok (v32 n6 ∷ [])
+unfolding runSeq stepInstr
+progDouble3Runs = refl
+
+-- Program 3: if/else with matching branch output types ([i32])
+abbrev pub progIfElse : Instrs
+progIfElse = icons (i32Const n1) (icons (ifElse (icons (i32Const n7) inil) (icons (i32Const n5) inil)) inil)
+
+pub progIfElseValid : checkSeq progIfElse [] ≡ some (i32 ∷ [])
+unfolding checkSeq checkInstr
+progIfElseValid = refl
+
+pub progIfElseRuns : runSeq progIfElse [] ≡ ok (v32 n7 ∷ [])
+unfolding runSeq stepInstr
+progIfElseRuns = refl
+
+-- Invalid Program 1: stack underflow (`i32.add` on empty stack) is refused.
+pub badUnderflowRefused : checkSeq (icons i32Add inil) [] ≡ none
+unfolding checkSeq checkInstr
+badUnderflowRefused = refl
+
+-- Invalid Program 2: type mismatch (`i64.const 1; i32.const 2; i32.add`) is refused.
+abbrev pub progMismatch : Instrs
+progMismatch = icons (i64Const n1) (icons (i32Const n2) (icons i32Add inil))
+
+pub badTypeMismatchRefused : checkSeq progMismatch [] ≡ none
+unfolding checkSeq checkInstr
+badTypeMismatchRefused = refl
+
+-- Invalid Program 3: `if/else` with mismatched branch stack types is refused.
+abbrev pub progBadBranch : Instrs
+progBadBranch = icons (i32Const n1) (icons (ifElse (icons (i32Const n1) inil) (icons (i64Const n1) inil)) inil)
+
+pub badBranchRefused : checkSeq progBadBranch [] ≡ none
+unfolding checkSeq checkInstr
+badBranchRefused = refl
+
+-- Invalid Program 4: `drop` on empty stack is refused.
+pub badDropRefused : checkSeq (icons drop inil) [] ≡ none
+unfolding checkSeq checkInstr
+badDropRefused = refl

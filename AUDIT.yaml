@@ -41,6 +41,11 @@ lanes:
   - win-model
   inspect:
   - the Windows functions and structures match Microsoft's documentation, and its lists match the model
+- id: wasm-model
+  paths:
+  - wasm-model
+  inspect:
+  - WebAssembly Core semantics and WASI guards keep zero holes, zero axioms and matching proofs
 - id: stack
   paths:
   - stack

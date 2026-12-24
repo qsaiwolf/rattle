@@ -1,0 +1,50 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// WASI 0.3 (Preview 3) Component Model interface for Open Rattle's verified
+// zero-copy HTTP/1.1 head guard (rfcs/0076-wasm-target.md, #20).
+//
+// Targets:
+//   - Backend / Edge: Wasmtime (37+/46+), wasmCloud (2.5+)
+//   - Web Browser:    jco + JSPI (async func -> JS Promise)
+//   - Desktop/Mobile: Wasmtime C API (Windows/Linux/Android), WasmKit (iOS/macOS)
+
+package openrattle:core@0.1.0;
+
+interface http-guard {
+    /// Zero-copy slice bounds inside the caller-supplied header buffer.
+    record span {
+        offset: u32,
+        len: u32,
+    }
+
+    /// Validated HTTP/1.1 head metadata with non-malleable framing.
+    record parsed-head {
+        method: span,
+        target: span,
+        content-length: option<u64>,
+        chunked: bool,
+        body-offset: u32,
+    }
+
+    /// RFC 9110 / RFC 9112 rejection reasons (never panics on arbitrary bytes).
+    enum parse-error {
+        malformed,
+        header-too-large,
+        control-byte,
+        ambiguous-framing,
+        incomplete,
+    }
+
+    /// Pure zero-copy head validation (fully provable in AnTT).
+    /// Rejects non-HTAB control bytes (0x00..=0x08, 0x0b, 0x0c, 0x0e..=0x1f, 0x7f)
+    /// and conflicting Content-Length + Transfer-Encoding headers.
+    parse-head: func(raw: list<u8>) -> result<parsed-head, parse-error>;
+
+    /// WASI 0.3 native async body framing check with backpressure.
+    handle-stream: async func(body: stream<u8>, expected-len: u64) -> result<u64, parse-error>;
+}
+
+world verified-edge {
+    export http-guard;
+}

@@ -1,0 +1,207 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Verified unsigned LEB128 decoding and byte-bound soundness for core wasm32
+-- (rfcs/0076-wasm-target.md, #20; W3C Wasm spec §5.2.2).
+--
+-- Proves (0 holes, 0 axioms):
+--   1. `decodeEmptyTruncates`  : empty input with positive fuel returns `lebTruncated`
+--   2. `decodeZeroFuelTooLong` : zero remaining byte budget returns `lebTooLong`
+--   3. `decodeSingleFinalOk`   : a final byte below `maxFinal` succeeds with exact value
+--   4. `decodeFinalOverflow`   : a final byte above `maxFinal` returns `lebOverflow`
+--   5. `decodeOverlongRefused` : a continuation past byte limit (e.g. >5 for u32) is rejected
+--   6. `decodeConsumesBound`   : every `lebOk v rest` consumes at most `maxFuel` bytes
+
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Nat use ℕ, zero, suc
+from std.Path use ap, refl, subst, sym, ◌≡◌
+from WasmCore.Memory use ltNat
+from WasmCore.Types use addNat, mulNat
+
+-- Encoded LEB128 byte tag: continuation bit clear (`finalByte`) or set (`contByte`).
+pub data LebByte : Type 0 where
+  finalByte : ℕ → LebByte
+  contByte : ℕ → LebByte
+
+-- Explicit decoder outcome (never panics, never silently truncates or wraps).
+pub data LebResult : Type 0 where
+  lebOk : ℕ → ℕ → List LebByte → LebResult
+  lebTruncated : LebResult
+  lebTooLong : LebResult
+  lebOverflow : LebResult
+
+-- Shared `leNat` helper (a <= b).
+abbrev pub leNat : ℕ → ℕ → Bool
+leNat zero _ = true
+leNat (suc _) zero = false
+leNat (suc a) (suc b) = leNat a b
+
+-- Build `acc + payload * scale` for a LEB128 digit step.
+abbrev pub stepLebVal : ℕ → ℕ → ℕ → ℕ
+stepLebVal acc payload scale = addNat acc (mulNat payload scale)
+
+-- Scale constant 128 represented structurally as `addNat` doubling (avoids huge literals in types).
+abbrev pub mul2 : ℕ → ℕ
+mul2 n = addNat n n
+
+abbrev pub mul128 : ℕ → ℕ
+mul128 n = mul2 (mul2 (mul2 (mul2 (mul2 (mul2 (mul2 n))))))
+
+-- `leb128` decoder parameterized by remaining byte budget (`fuel`),
+-- `maxFinal` allowed on the last permitted byte (`fuel = 1`),
+-- accumulated value (`acc`), and current base weight (`scale`).
+abbrev pub decodeLebAux : ℕ → ℕ → ℕ → ℕ → List LebByte → LebResult
+decodeLebAux zero _ _ _ _ = lebTooLong
+decodeLebAux (suc _) _ _ _ [] = lebTruncated
+decodeLebAux (suc zero) maxFinal acc scale (finalByte v ∷ rest) =
+  cond (leNat v maxFinal) (lebOk (stepLebVal acc v scale) (suc zero) rest) lebOverflow
+decodeLebAux (suc zero) _ _ _ (contByte _ ∷ _) = lebTooLong
+decodeLebAux (suc (suc k)) maxFinal acc scale (finalByte v ∷ rest) =
+  cond (ltNat v (mul128 (suc zero)))
+    (lebOk (stepLebVal acc v scale) (suc zero) rest)
+    lebOverflow
+decodeLebAux (suc (suc k)) maxFinal acc scale (contByte v ∷ rest) =
+  cond (ltNat v (mul128 (suc zero)))
+    (finishCont (decodeLebAux (suc k) maxFinal (stepLebVal acc v scale) (mul128 scale) rest))
+    lebOverflow
+  where
+    finishCont : LebResult → LebResult
+    finishCont (lebOk val used rest') = lebOk val (suc used) rest'
+    finishCont lebTruncated = lebTruncated
+    finishCont lebTooLong = lebTooLong
+    finishCont lebOverflow = lebOverflow
+
+-- Convenience entry for unsigned LEB128 with explicit byte limit `maxBytes` and `maxLast`.
+abbrev pub decodeLeb : ℕ → ℕ → List LebByte → LebResult
+decodeLeb maxBytes maxLast bs = decodeLebAux maxBytes maxLast zero (suc zero) bs
+
+-- Theorem 1: Empty input with positive budget always yields `lebTruncated`.
+pub decodeEmptyTruncates : (k maxFinal acc scale : ℕ) →
+  decodeLebAux (suc k) maxFinal acc scale [] ≡ lebTruncated
+decodeEmptyTruncates zero _ _ _ = refl
+decodeEmptyTruncates (suc _) _ _ _ = refl
+
+-- Theorem 2: Zero remaining byte budget always yields `lebTooLong`.
+pub decodeZeroFuelTooLong : (maxFinal acc scale : ℕ) → (bs : List LebByte) →
+  decodeLebAux zero maxFinal acc scale bs ≡ lebTooLong
+decodeZeroFuelTooLong _ _ _ _ = refl
+
+-- Theorem 3: At the final permitted byte (`fuel = 1`), `v <= maxFinal` succeeds with exact value.
+pub decodeSingleFinalOk : (maxFinal acc scale v : ℕ) → (rest : List LebByte) →
+  leNat v maxFinal ≡ true →
+  decodeLebAux (suc zero) maxFinal acc scale (finalByte v ∷ rest) ≡ lebOk (stepLebVal acc v scale) (suc zero) rest
+decodeSingleFinalOk maxFinal acc scale v rest h =
+  subst (λ b . cond b (lebOk (stepLebVal acc v scale) (suc zero) rest) lebOverflow ≡ lebOk (stepLebVal acc v scale) (suc zero) rest)
+    (sym h) refl
+
+-- Theorem 4: At the final permitted byte (`fuel = 1`), `v > maxFinal` fails with `lebOverflow`.
+pub decodeFinalOverflow : (maxFinal acc scale v : ℕ) → (rest : List LebByte) →
+  leNat v maxFinal ≡ false →
+  decodeLebAux (suc zero) maxFinal acc scale (finalByte v ∷ rest) ≡ lebOverflow
+decodeFinalOverflow maxFinal acc scale v rest h =
+  subst (λ b . cond b (lebOk (stepLebVal acc v scale) (suc zero) rest) lebOverflow ≡ lebOverflow)
+    (sym h) refl
+
+-- Theorem 5: A continuation byte at the final permitted byte (`fuel = 1`) is rejected as `lebTooLong`.
+pub decodeOverlongRefused : (maxFinal acc scale v : ℕ) → (rest : List LebByte) →
+  decodeLebAux (suc zero) maxFinal acc scale (contByte v ∷ rest) ≡ lebTooLong
+decodeOverlongRefused _ _ _ _ _ = refl
+
+-- Discrimination helper for `LebResult`.
+lebCode : LebResult → Type 0
+lebCode (lebOk _ _ _) = Unit
+lebCode lebTruncated = ⊥
+lebCode lebTooLong = ⊥
+lebCode lebOverflow = ⊥
+
+lebNotOk : {r : LebResult} → {v u : ℕ} → {rs : List LebByte} → lebCode r ≡ ⊥ → r ≡ lebOk v u rs → ⊥
+unfolding lebCode
+lebNotOk {r = lebOk _ _ _} h _ = subst (λ t . t) h tt
+lebNotOk {r = lebTruncated} _ q = subst lebCode (sym q) tt
+lebNotOk {r = lebTooLong} _ q = subst lebCode (sym q) tt
+lebNotOk {r = lebOverflow} _ q = subst lebCode (sym q) tt
+
+usedOf : LebResult → ℕ
+usedOf (lebOk _ u _) = u
+usedOf lebTruncated = zero
+usedOf lebTooLong = zero
+usedOf lebOverflow = zero
+
+okUsedInj : {v1 v2 u1 u2 : ℕ} → {r1 r2 : List LebByte} → lebOk v1 u1 r1 ≡ lebOk v2 u2 r2 → u1 ≡ u2
+unfolding usedOf
+okUsedInj q = ap usedOf q
+
+-- `leNat (suc zero) (suc n) ≡ true`
+oneLeSuc : (n : ℕ) → leNat (suc zero) (suc n) ≡ true
+oneLeSuc _ = refl
+
+-- Theorem 6: On any `lebOk val used rest`, the consumed byte count satisfies `used <= fuel`.
+pub decodeConsumesBound : (fuel maxFinal acc scale : ℕ) → (bs : List LebByte) →
+  (val used : ℕ) → (rest : List LebByte) →
+  decodeLebAux fuel maxFinal acc scale bs ≡ lebOk val used rest →
+  leNat used fuel ≡ true
+unfolding lebCode
+decodeConsumesBound zero _ _ _ _ _ _ _ p = absurd (lebNotOk {r = lebTooLong} refl p)
+decodeConsumesBound (suc zero) _ _ _ [] _ _ _ p = absurd (lebNotOk {r = lebTruncated} refl p)
+decodeConsumesBound (suc (suc _)) _ _ _ [] _ _ _ p = absurd (lebNotOk {r = lebTruncated} refl p)
+decodeConsumesBound (suc zero) _ _ _ (contByte _ ∷ _) _ _ _ p = absurd (lebNotOk {r = lebTooLong} refl p)
+decodeConsumesBound (suc zero) maxFinal acc scale (finalByte v ∷ r) val used rest p =
+  go (leNat v maxFinal) p
+  where
+    go : (b : Bool) → cond b (lebOk (stepLebVal acc v scale) (suc zero) r) lebOverflow ≡ lebOk val used rest →
+      leNat used (suc zero) ≡ true
+    go false q = absurd (lebNotOk {r = lebOverflow} refl q)
+    go true q = subst (λ u . leNat u (suc zero) ≡ true) (okUsedInj q) refl
+decodeConsumesBound (suc (suc k)) maxFinal acc scale (finalByte v ∷ r) val used rest p =
+  go (ltNat v (mul128 (suc zero))) p
+  where
+    go : (b : Bool) → cond b (lebOk (stepLebVal acc v scale) (suc zero) r) lebOverflow ≡ lebOk val used rest →
+      leNat used (suc (suc k)) ≡ true
+    go false q = absurd (lebNotOk {r = lebOverflow} refl q)
+    go true q = subst (λ u . leNat u (suc (suc k)) ≡ true) (okUsedInj q) (oneLeSuc (suc k))
+decodeConsumesBound (suc (suc k)) maxFinal acc scale (contByte v ∷ r) val used rest p =
+  go (ltNat v (mul128 (suc zero))) p
+    (λ val' used' rest' es . decodeConsumesBound (suc k) maxFinal (stepLebVal acc v scale) (mul128 scale) r val' used' rest' es)
+  where
+    finish : LebResult → LebResult
+    finish (lebOk val' used' rest') = lebOk val' (suc used') rest'
+    finish lebTruncated = lebTruncated
+    finish lebTooLong = lebTooLong
+    finish lebOverflow = lebOverflow
+
+    stepSub : (sub : LebResult) →
+      decodeLebAux (suc k) maxFinal (stepLebVal acc v scale) (mul128 scale) r ≡ sub →
+      finish sub ≡ lebOk val used rest →
+      ((val' used' : ℕ) → (rest' : List LebByte) →
+        decodeLebAux (suc k) maxFinal (stepLebVal acc v scale) (mul128 scale) r ≡ lebOk val' used' rest' →
+        leNat used' (suc k) ≡ true) →
+      leNat used (suc (suc k)) ≡ true
+    stepSub lebTruncated _ q _ = absurd (lebNotOk {r = lebTruncated} refl q)
+    stepSub lebTooLong _ q _ = absurd (lebNotOk {r = lebTooLong} refl q)
+    stepSub lebOverflow _ q _ = absurd (lebNotOk {r = lebOverflow} refl q)
+    stepSub (lebOk val' used' rest') es q ih =
+      subst (λ u . leNat u (suc (suc k)) ≡ true) (okUsedInj q) (ih val' used' rest' es)
+
+    go : (b : Bool) →
+      cond b (finish (decodeLebAux (suc k) maxFinal (stepLebVal acc v scale) (mul128 scale) r)) lebOverflow ≡ lebOk val used rest →
+      ((val' used' : ℕ) → (rest' : List LebByte) →
+        decodeLebAux (suc k) maxFinal (stepLebVal acc v scale) (mul128 scale) r ≡ lebOk val' used' rest' →
+        leNat used' (suc k) ≡ true) →
+      leNat used (suc (suc k)) ≡ true
+    go false q _ = absurd (lebNotOk {r = lebOverflow} refl q)
+    go true q ih = stepSub (decodeLebAux (suc k) maxFinal (stepLebVal acc v scale) (mul128 scale) r) refl q ih
+
+-- Concrete sanity theorems (checked by reduction, 0 holes):
+-- 1. Single zero byte decodes to (0, 1 byte consumed).
+pub testDecodeZero : decodeLeb (suc (suc zero)) (suc zero) (finalByte zero ∷ []) ≡ lebOk zero (suc zero) []
+testDecodeZero = refl
+
+-- 2. Continuation byte hitting a 1-byte limit is rejected as `lebTooLong`.
+pub testDecodeOverlong1 : decodeLeb (suc zero) (suc zero) (contByte zero ∷ finalByte (suc zero) ∷ []) ≡ lebTooLong
+testDecodeOverlong1 = refl
+
+-- 3. `0x80 0x01` (LEB128 for 128) decodes to (128, 2 bytes consumed).
+pub testDecode128 :
+  decodeLeb (suc (suc zero)) (suc zero) (contByte zero ∷ finalByte (suc zero) ∷ [])
+    ≡ lebOk (mul128 (suc zero)) (suc (suc zero)) []
+testDecode128 = refl

@@ -1,0 +1,220 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Verified local-variable operations (`local.get`, `local.set`, `local.tee`)
+-- for core wasm32 (rfcs/0076-wasm-target.md, #20; W3C Wasm spec §4.4.3).
+--
+-- Proves (0 holes, 0 axioms):
+--   1. `oobGetReturnsNone`    : reading from empty locals yields `none`
+--   2. `oobSetReturnsNone`    : writing to empty locals yields `none`
+--   3. `setPreservesLen`      : a successful `local.set` preserves frame length
+--   4. `getAfterSetSame`      : `local.get` at the written slot returns the written value
+--   5. `getAfterSetOther`     : `local.set` at `i` leaves every slot `j != i` unchanged
+--   6. `setPreservesTyping`   : writing a value matching slot `i`'s type keeps `StackTyped`
+--   7. `teeKeepsValueOnStack` : `local.tee` updates the slot AND leaves the value on the stack
+--   8. `getOnEmptyTraps`      : `execLocalGet` on empty locals traps
+--   9. `setOnEmptyStackTraps` : `execLocalSet` on empty stack traps
+
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Nat use ℕ, zero, suc
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from WasmCore.Types use StackTyped, Val, ValType, eqNat, stCons, stNil, typeOf
+
+-- Result of executing a local instruction on `(locals, stack)`.
+pub data LocalStep : Type 0 where
+  lOk : List Val → List Val → LocalStep
+  lTrap : LocalStep
+
+abbrev pub lenLocals : List Val → ℕ
+lenLocals [] = zero
+lenLocals (_ ∷ xs) = suc (lenLocals xs)
+
+abbrev pub localGet : List Val → ℕ → Option Val
+localGet [] _ = none
+localGet (x ∷ _) zero = some x
+localGet (_ ∷ xs) (suc i) = localGet xs i
+
+abbrev pub localSet : List Val → ℕ → Val → Option (List Val)
+localSet [] _ _ = none
+localSet (_ ∷ xs) zero v = some (v ∷ xs)
+localSet (x ∷ xs) (suc i) v =
+  elim (localSet xs i v) [
+    none ↦ none
+  | some xs' ↦ some (x ∷ xs')
+  ]
+
+abbrev pub typeAt : List ValType → ℕ → Option ValType
+typeAt [] _ = none
+typeAt (t ∷ _) zero = some t
+typeAt (_ ∷ ts) (suc i) = typeAt ts i
+
+abbrev pub execLocalGet : List Val → List Val → ℕ → LocalStep
+execLocalGet ls vs idx =
+  elim (localGet ls idx) [
+    none ↦ lTrap
+  | some v ↦ lOk ls (v ∷ vs)
+  ]
+
+abbrev pub execLocalSet : List Val → List Val → ℕ → LocalStep
+execLocalSet _ [] _ = lTrap
+execLocalSet ls (v ∷ vs) idx =
+  elim (localSet ls idx v) [
+    none ↦ lTrap
+  | some ls' ↦ lOk ls' vs
+  ]
+
+abbrev pub execLocalTee : List Val → List Val → ℕ → LocalStep
+execLocalTee _ [] _ = lTrap
+execLocalTee ls (v ∷ vs) idx =
+  elim (localSet ls idx v) [
+    none ↦ lTrap
+  | some ls' ↦ lOk ls' (v ∷ vs)
+  ]
+
+-- Discrimination helpers (top-level so `unfolding` stays clean).
+optNoneCode : {A : Type 0} → Option A → Type 0
+optNoneCode none = ⊥
+optNoneCode (some _) = Unit
+
+none≢some : {A : Type 0} → {x : A} → none ≡ some x → ⊥
+unfolding optNoneCode
+none≢some {A} q = subst (optNoneCode {A = A}) (sym q) tt
+
+someInj : {A : Type 0} → {x y : A} → some x ≡ some y → x ≡ y
+someInj {x = x} q =
+  let f : Option _ → _ = elim [ none ↦ x | some z ↦ z ] in
+  ap f q
+
+boolCode : Bool → Type 0
+boolCode true = Unit
+boolCode false = ⊥
+
+true≢false : true ≡ false → ⊥
+unfolding boolCode
+true≢false q = subst boolCode q tt
+
+-- Theorem 1: reading from empty locals returns `none`.
+pub oobGetReturnsNone : (idx : ℕ) → localGet [] idx ≡ none
+oobGetReturnsNone _ = refl
+
+-- Theorem 2: writing to empty locals returns `none`.
+pub oobSetReturnsNone : (idx : ℕ) → (v : Val) → localSet [] idx v ≡ none
+oobSetReturnsNone _ _ = refl
+
+-- Theorem 3: a successful `local.set` preserves frame length.
+pub setPreservesLen : (ls ls' : List Val) → (idx : ℕ) → (v : Val) →
+  localSet ls idx v ≡ some ls' → lenLocals ls' ≡ lenLocals ls
+setPreservesLen [] _ _ _ q = absurd (none≢some q)
+setPreservesLen (_ ∷ xs) ls' zero v q =
+  let e : (v ∷ xs) ≡ ls' = someInj q in
+  sym (ap lenLocals e)
+setPreservesLen (x ∷ xs) ls' (suc i) v q =
+  go (localSet xs i v) refl q (λ xs' hr . setPreservesLen xs xs' i v hr)
+  where
+    go : (r : Option (List Val)) → localSet xs i v ≡ r →
+      elim r [ none ↦ none | some xs' ↦ some (x ∷ xs') ] ≡ some ls' →
+      ((xs' : List Val) → localSet xs i v ≡ some xs' → lenLocals xs' ≡ lenLocals xs) →
+      lenLocals ls' ≡ suc (lenLocals xs)
+    go none _ p _ = absurd (none≢some p)
+    go (some xs') hr p ih =
+      let e : (x ∷ xs') ≡ ls' = someInj p in
+      sym (ap lenLocals e) ∙ ap suc (ih xs' hr)
+
+-- Theorem 4: `local.get` at the written slot returns the exact written value.
+pub getAfterSetSame : (ls ls' : List Val) → (idx : ℕ) → (v : Val) →
+  localSet ls idx v ≡ some ls' → localGet ls' idx ≡ some v
+getAfterSetSame [] _ _ _ q = absurd (none≢some q)
+getAfterSetSame (_ ∷ xs) ls' zero v q =
+  let e : (v ∷ xs) ≡ ls' = someInj q in
+  subst (λ ys . localGet ys zero ≡ some v) e refl
+getAfterSetSame (x ∷ xs) ls' (suc i) v q =
+  go (localSet xs i v) refl q (λ xs' hr . getAfterSetSame xs xs' i v hr)
+  where
+    go : (r : Option (List Val)) → localSet xs i v ≡ r →
+      elim r [ none ↦ none | some xs' ↦ some (x ∷ xs') ] ≡ some ls' →
+      ((xs' : List Val) → localSet xs i v ≡ some xs' → localGet xs' i ≡ some v) →
+      localGet ls' (suc i) ≡ some v
+    go none _ p _ = absurd (none≢some p)
+    go (some xs') hr p ih =
+      let e : (x ∷ xs') ≡ ls' = someInj p in
+      subst (λ ys . localGet ys (suc i) ≡ some v) e (ih xs' hr)
+
+-- Theorem 5: `local.set` at `i` leaves every slot `j != i` unchanged.
+pub getAfterSetOther : (ls ls' : List Val) → (i j : ℕ) → (v : Val) →
+  eqNat i j ≡ false → localSet ls i v ≡ some ls' →
+  localGet ls' j ≡ localGet ls j
+getAfterSetOther [] _ _ _ _ _ q = absurd (none≢some q)
+getAfterSetOther (_ ∷ _) _ zero zero _ ne _ = absurd (true≢false ne)
+getAfterSetOther (_ ∷ xs) ls' zero (suc j') v _ q =
+  let e : (v ∷ xs) ≡ ls' = someInj q in
+  subst (λ ys . localGet ys (suc j') ≡ localGet xs j') e refl
+getAfterSetOther (x ∷ xs) ls' (suc i') zero v _ q = go (localSet xs i' v) refl q
+  where
+    go : (r : Option (List Val)) → localSet xs i' v ≡ r →
+      elim r [ none ↦ none | some xs' ↦ some (x ∷ xs') ] ≡ some ls' →
+      localGet ls' zero ≡ some x
+    go none _ p = absurd (none≢some p)
+    go (some xs') _ p =
+      let e : (x ∷ xs') ≡ ls' = someInj p in
+      subst (λ ys . localGet ys zero ≡ some x) e refl
+getAfterSetOther (x ∷ xs) ls' (suc i') (suc j') v ne q =
+  go (localSet xs i' v) refl q (λ xs' hr . getAfterSetOther xs xs' i' j' v ne hr)
+  where
+    go : (r : Option (List Val)) → localSet xs i' v ≡ r →
+      elim r [ none ↦ none | some xs' ↦ some (x ∷ xs') ] ≡ some ls' →
+      ((xs' : List Val) → localSet xs i' v ≡ some xs' → localGet xs' j' ≡ localGet xs j') →
+      localGet ls' (suc j') ≡ localGet xs j'
+    go none _ p _ = absurd (none≢some p)
+    go (some xs') hr p ih =
+      let e : (x ∷ xs') ≡ ls' = someInj p in
+      subst (λ ys . localGet ys (suc j') ≡ localGet xs j') e (ih xs' hr)
+
+-- Theorem 6: writing a value matching slot `idx`'s declared type preserves `StackTyped`.
+pub setPreservesTyping : {ls : List Val} → {ts : List ValType} →
+  (ls' : List Val) → (idx : ℕ) → (v : Val) → (t : ValType) →
+  StackTyped ls ts → typeAt ts idx ≡ some t → typeOf v ≡ t →
+  localSet ls idx v ≡ some ls' → StackTyped ls' ts
+setPreservesTyping _ _ _ _ stNil _ _ q = absurd (none≢some q)
+setPreservesTyping ls' zero v t (stCons {vs = xs} _ rest) ht hv q =
+  let e : (v ∷ xs) ≡ ls' = someInj q in
+  let et : t ≡ _ = someInj (sym ht) in
+  let hv' : typeOf v ≡ _ = hv ∙ et in
+  subst (λ ys . StackTyped ys _) e (stCons hv' rest)
+setPreservesTyping ls' (suc i) v t (stCons {v = x} {vs = xs} {t = tx} {ts = tr} hx rest) ht hv q =
+  go (localSet xs i v) refl q (λ xs' hr . setPreservesTyping xs' i v t rest ht hv hr)
+  where
+    go : (r : Option (List Val)) → localSet xs i v ≡ r →
+      elim r [ none ↦ none | some xs' ↦ some (x ∷ xs') ] ≡ some ls' →
+      ((xs' : List Val) → localSet xs i v ≡ some xs' → StackTyped xs' tr) →
+      StackTyped ls' (tx ∷ tr)
+    go none _ p _ = absurd (none≢some p)
+    go (some xs') hr p ih =
+      let e : (x ∷ xs') ≡ ls' = someInj p in
+      subst (λ ys . StackTyped ys (tx ∷ tr)) e (stCons hx (ih xs' hr))
+
+-- Theorem 7: `local.tee` writes slot `idx` and keeps the value on the operand stack.
+pub teeKeepsValueOnStack : (ls ls' : List Val) → (vs : List Val) → (idx : ℕ) → (v : Val) →
+  localSet ls idx v ≡ some ls' → execLocalTee ls (v ∷ vs) idx ≡ lOk ls' (v ∷ vs)
+teeKeepsValueOnStack ls ls' vs idx v q =
+  ap (λ r . elim r [ none ↦ lTrap | some ys ↦ lOk ys (v ∷ vs) ]) q
+
+-- Theorem 8: `local.get` on empty locals traps.
+pub getOnEmptyTraps : (vs : List Val) → (idx : ℕ) → execLocalGet [] vs idx ≡ lTrap
+getOnEmptyTraps _ _ = refl
+
+-- Theorem 9: `local.set` on empty operand stack traps.
+pub setOnEmptyStackTraps : (ls : List Val) → (idx : ℕ) → execLocalSet ls [] idx ≡ lTrap
+setOnEmptyStackTraps _ _ = refl
+
+-- Theorem 10: `execLocalGet` on a valid slot pushes the exact local value and preserves locals.
+pub execLocalGetOkExact : (ls vs : List Val) → (idx : ℕ) → (v : Val) →
+  localGet ls idx ≡ some v → execLocalGet ls vs idx ≡ lOk ls (v ∷ vs)
+execLocalGetOkExact ls vs idx v q =
+  ap (λ r . elim r [ none ↦ lTrap | some x ↦ lOk ls (x ∷ vs) ]) q
+
+-- Theorem 11: `execLocalSet` on a valid slot pops the value and stores the updated locals frame.
+pub execLocalSetOkExact : (ls ls' vs : List Val) → (idx : ℕ) → (v : Val) →
+  localSet ls idx v ≡ some ls' → execLocalSet ls (v ∷ vs) idx ≡ lOk ls' vs
+execLocalSetOkExact ls ls' vs idx v q =
+  ap (λ r . elim r [ none ↦ lTrap | some ys ↦ lOk ys vs ]) q

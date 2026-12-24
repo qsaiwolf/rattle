@@ -1,0 +1,117 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Verified `i32` division, remainder, signed overflow trap, and shift-mask
+-- semantics for core wasm32 (rfcs/0076-wasm-target.md, #20; W3C Wasm spec §4.3.2).
+--
+-- Proves (0 holes, 0 axioms):
+--   1. `divUZeroTraps`       : unsigned division by zero always traps
+--   2. `remUZeroTraps`       : unsigned remainder by zero always traps
+--   3. `divSZeroTraps`       : signed division by zero always traps
+--   4. `divSMinNegOneTraps`  : `i32.MIN / -1` traps with `divTrapOverflow`
+--   5. `remUNonZeroBounded`  : `remU a (suc b)` returns a remainder strictly `< suc b`
+--   6. `shamtZeroIsZero`     : shift amount 0 masks to 0
+--   7. `shamt32IsZero`       : shift amount 32 wraps to 0 (mod 32)
+--   8. `shamt33IsOne`        : shift amount 33 wraps to 1 (mod 32)
+--   9. `shamtMaskLt32`       : `shamtMask n` is strictly `< 32` for every input `n`
+
+from std.Bool use Bool, cond, false, true
+from std.Nat use ℕ, zero, suc
+from std.Path use refl, ◌≡◌
+from WasmCore.Memory use ltNat
+from WasmCore.Wrap use ModResult, modAux, modBelow, modOk
+
+pub data DivRes : Type 0 where
+  divOk : ℕ → DivRes
+  divTrapZero : DivRes
+  divTrapOverflow : DivRes
+
+pub data RemRes : Type 0 where
+  remOk : ModResult → RemRes
+  remTrapZero : RemRes
+
+-- Explicit signed-divisor sign tag (`posMag n` = +n, `negMag n` = -(n+1)).
+-- Thus `negMag zero` encodes `-1` uniquely with zero redundant `-0`.
+pub data SInt : Type 0 where
+  posMag : ℕ → SInt
+  negMag : ℕ → SInt
+
+-- Fuel-bounded unsigned integer division: `divAux fuel a b` computes `floor(a / b)`.
+abbrev pub divAux : ℕ → ℕ → ℕ → ℕ
+divAux zero _ _ = zero
+divAux _ _ zero = zero
+divAux (suc fuel) a (suc b) =
+  cond (ltNat a (suc b))
+    zero
+    (suc (divAux fuel (subN a (suc b)) (suc b)))
+  where
+    subN : ℕ → ℕ → ℕ
+    subN x zero = x
+    subN zero (suc _) = zero
+    subN (suc x) (suc y) = subN x y
+
+abbrev pub divU : ℕ → ℕ → DivRes
+divU _ zero = divTrapZero
+divU a (suc b) = divOk (divAux (suc a) a (suc b))
+
+abbrev pub remU : ℕ → ℕ → RemRes
+remU _ zero = remTrapZero
+remU a (suc b) = remOk (modAux (suc a) (suc b) a)
+
+-- Signed division guard: catches both divisor == 0 and `i32.MIN / -1` overflow.
+abbrev pub divSGuard : Bool → SInt → DivRes
+divSGuard _ (posMag zero) = divTrapZero
+divSGuard true (negMag zero) = divTrapOverflow
+divSGuard _ (posMag (suc q)) = divOk (suc q)
+divSGuard _ (negMag (suc q)) = divOk (suc q)
+divSGuard false (negMag zero) = divOk zero
+
+-- Wasm shift amount masking: `shift % 32`.
+abbrev pub shamtMask : ℕ → ModResult
+shamtMask n = modAux (suc n) 32 n
+
+-- Theorem 1: unsigned division by zero traps.
+pub divUZeroTraps : (a : ℕ) → divU a zero ≡ divTrapZero
+divUZeroTraps _ = refl
+
+-- Theorem 2: unsigned remainder by zero traps.
+pub remUZeroTraps : (a : ℕ) → remU a zero ≡ remTrapZero
+remUZeroTraps _ = refl
+
+-- Theorem 3: signed division by zero traps regardless of `isMin`.
+pub divSZeroTraps : (isMin : Bool) → divSGuard isMin (posMag zero) ≡ divTrapZero
+divSZeroTraps _ = refl
+
+-- Theorem 4: `i32.MIN / -1` traps with `divTrapOverflow`.
+pub divSMinNegOneTraps : divSGuard true (negMag zero) ≡ divTrapOverflow
+divSMinNegOneTraps = refl
+
+-- Theorem 5: if `remU a (suc b)` returns `remOk (modOk r)`, then `r < suc b`.
+pub remUNonZeroBounded : (a b r : ℕ) →
+  modAux (suc a) (suc b) a ≡ modOk r → ltNat r (suc b) ≡ true
+remUNonZeroBounded a b r h = modBelow (suc a) b a r h
+
+-- Theorem 6: shift amount 0 masks to 0.
+pub shamtZeroIsZero : shamtMask zero ≡ modOk zero
+shamtZeroIsZero = refl
+
+-- Theorem 7: shift amount 32 wraps to 0.
+pub shamt32IsZero : shamtMask 32 ≡ modOk zero
+shamt32IsZero = refl
+
+-- Theorem 8: shift amount 33 wraps to 1.
+pub shamt33IsOne : shamtMask 33 ≡ modOk (suc zero)
+shamt33IsOne = refl
+
+-- Theorem 9: any shift mask result is strictly `< 32`.
+pub shamtMaskLt32 : (n r : ℕ) → shamtMask n ≡ modOk r → ltNat r 32 ≡ true
+shamtMaskLt32 n r h = modBelow (suc n) 31 n r h
+
+-- Concrete arithmetic sanity theorems.
+pub testDivU10By3 : divU 10 3 ≡ divOk 3
+testDivU10By3 = refl
+
+pub testRemU10By3 : remU 10 3 ≡ remOk (modOk 1)
+testRemU10By3 = refl
+
+pub testDivU10By0 : divU 10 0 ≡ divTrapZero
+testDivU10By0 = refl

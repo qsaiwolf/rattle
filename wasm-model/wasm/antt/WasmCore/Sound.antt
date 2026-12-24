@@ -1,0 +1,199 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Inductive Type Safety (Progress + Preservation) for WasmCore:
+--   For every instruction sequence `code`, static stack types `ts`, `ts'`,
+--   and runtime operand stack `vs` with `StackTyped vs ts`:
+--     checkSeq code ts ≡ some ts'  →  SafeResult ts' (runSeq code vs)
+-- Zero holes, zero axioms.
+
+from std.Bool use Bool, false, true, cond
+from std.List use List, ◌∷◌
+from std.Nat use ℕ, zero, suc
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+from WasmCore.Types use Instr, Instrs, StackTyped, Val, ValType, andLeft, andRight, drop, eqStackTypeSound, eqValTypeSound, i32, i32Add, i32Const, i32Eq, i32Eqz, i32Mul, i32Sub, i64, i64Add, i64Const, i64Eqz, icons, ifElse, inil, nop, select, stCons, stNil, typeOf, v32, v64
+from WasmCore.Validate use bindOpt, checkInstr, checkSeq, matchBranchOut
+from WasmCore.Step use ExecResult, bindExec, ok, pickBranch, runSeq, selectVal, stepInstr
+
+pub data SafeResult (ts : List ValType) : ExecResult → Type 0 where
+  safeOk : {vs : List Val} → StackTyped vs ts → SafeResult ts (ok vs)
+
+optionCode : {A : Type 0} → Option A → Type 0
+optionCode none = ⊥
+optionCode (some _) = Unit
+
+none≢some : {A : Type 0} → {x : A} → none ≡ some x → ⊥
+unfolding optionCode
+none≢some p = subst optionCode (sym p) tt
+
+getSome : {A : Type 0} → A → Option A → A
+getSome d none = d
+getSome _ (some x) = x
+
+someInj : {A : Type 0} → {x y : A} → some x ≡ some y → x ≡ y
+unfolding getSome
+someInj {x = x} p = ap (getSome x) p
+
+valTypeCode : ValType → ValType → Type 0
+valTypeCode i32 i32 = Unit
+valTypeCode i64 i64 = Unit
+valTypeCode i32 i64 = ⊥
+valTypeCode i64 i32 = ⊥
+
+i32≢i64 : i32 ≡ i64 → ⊥
+unfolding valTypeCode
+i32≢i64 p = subst (valTypeCode i32) p tt
+
+i64≢i32 : i64 ≡ i32 → ⊥
+unfolding valTypeCode
+i64≢i32 p = subst (valTypeCode i64) p tt
+
+condSome : {A : Type 0} → {b : Bool} → {x y : A} → cond b (some x) none ≡ some y → b ≡ true
+condSome {b = true} _ = refl
+condSome {b = false} p = absurd (none≢some p)
+
+condSomeEq : {A : Type 0} → {b : Bool} → {x y : A} → cond b (some x) none ≡ some y → x ≡ y
+condSomeEq {b = true} p = someInj p
+condSomeEq {b = false} p = absurd (none≢some p)
+
+selectSafe : (c : ℕ) → {v1 v2 : Val} → {vs : List Val} → {t1 t2 : ValType} → {ts : List ValType} →
+  typeOf v1 ≡ t1 → typeOf v2 ≡ t2 → t1 ≡ t2 → StackTyped vs ts →
+  StackTyped (selectVal c v1 v2 ∷ vs) (t1 ∷ ts)
+selectSafe zero _ p2 eq st = stCons (subst (λ t . typeOf _ ≡ t) (sym eq) p2) st
+selectSafe (suc _) p1 _ _ st = stCons p1 st
+
+branchSound : (k : ℕ) → {ts' : List ValType} → {res1 res2 : ExecResult} →
+  (r1 r2 : Option (List ValType)) →
+  ((o1 : List ValType) → r1 ≡ some o1 → SafeResult o1 res1) →
+  ((o2 : List ValType) → r2 ≡ some o2 → SafeResult o2 res2) →
+  matchBranchOut r1 r2 ≡ some ts' → SafeResult ts' (pickBranch k res1 res2)
+branchSound _ none _ _ _ q = absurd (none≢some q)
+branchSound _ (some _) none _ _ q = absurd (none≢some q)
+branchSound zero (some o1) (some o2) _ f2 q =
+  let eqO = eqStackTypeSound o1 o2 (condSome q) in
+  let eqOut = condSomeEq q in
+  subst (λ t . SafeResult t _) eqOut (subst (λ t . SafeResult t _) (sym eqO) (f2 o2 refl))
+branchSound (suc _) (some o1) (some o2) f1 _ q =
+  subst (λ t . SafeResult t _) (condSomeEq q) (f1 o1 refl)
+
+stepThenRun : {ts' : List ValType} → {res : ExecResult} →
+  (r : Option (List ValType)) →
+  ((ts1 : List ValType) → r ≡ some ts1 → SafeResult ts1 res) →
+  (rest : Instrs) →
+  ((ts1 : List ValType) → (vs1 : List Val) → StackTyped vs1 ts1 → checkSeq rest ts1 ≡ some ts' → SafeResult ts' (runSeq rest vs1)) →
+  bindOpt r (λ ts1 . checkSeq rest ts1) ≡ some ts' →
+  SafeResult ts' (bindExec res (λ vs1 . runSeq rest vs1))
+stepThenRun none _ _ _ q = absurd (none≢some q)
+stepThenRun {ts' = ts'} (some ts1) stepF rest runF q =
+  matchStep (stepF ts1 refl) (λ vs1 st1 . runF ts1 vs1 st1 q)
+  where
+    matchStep : {r : ExecResult} → SafeResult ts1 r →
+      ((vs1 : List Val) → StackTyped vs1 ts1 → SafeResult ts' (runSeq rest vs1)) →
+      SafeResult ts' (bindExec r (λ vs1 . runSeq rest vs1))
+    matchStep (safeOk {vs = vs1} st1) k = k vs1 st1
+
+mutual
+  unfolding checkInstr checkSeq stepInstr runSeq
+  pub stepSound : (i : Instr) → {vs : List Val} → {ts ts' : List ValType} →
+    StackTyped vs ts → checkInstr i ts ≡ some ts' → SafeResult ts' (stepInstr i vs)
+  stepSound nop st p = safeOk (subst (λ t . StackTyped _ t) (someInj p) st)
+
+  stepSound drop stNil p = absurd (none≢some p)
+  stepSound drop (stCons _ st) p = safeOk (subst (λ t . StackTyped _ t) (someInj p) st)
+
+  stepSound (i32Const _) st p = safeOk (subst (λ t . StackTyped _ t) (someInj p) (stCons refl st))
+  stepSound (i64Const _) st p = safeOk (subst (λ t . StackTyped _ t) (someInj p) (stCons refl st))
+
+  stepSound i32Add stNil p = absurd (none≢some p)
+  stepSound i32Add (stCons _ stNil) p = absurd (none≢some p)
+  stepSound i32Add (stCons {v = v32 _} _ (stCons {v = v32 _} _ st)) p =
+    safeOk (subst (λ t . StackTyped _ t) (condSomeEq p) (stCons refl st))
+  stepSound i32Add (stCons {v = v64 _} p2 (stCons _ _)) p =
+    let e2 = eqValTypeSound i32 _ (andLeft _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e2) p2))
+  stepSound i32Add (stCons {v = v32 _} _ (stCons {v = v64 _} p1 _)) p =
+    let e1 = eqValTypeSound i32 _ (andRight _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e1) p1))
+
+  stepSound i32Sub stNil p = absurd (none≢some p)
+  stepSound i32Sub (stCons _ stNil) p = absurd (none≢some p)
+  stepSound i32Sub (stCons {v = v32 _} _ (stCons {v = v32 _} _ st)) p =
+    safeOk (subst (λ t . StackTyped _ t) (condSomeEq p) (stCons refl st))
+  stepSound i32Sub (stCons {v = v64 _} p2 (stCons _ _)) p =
+    let e2 = eqValTypeSound i32 _ (andLeft _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e2) p2))
+  stepSound i32Sub (stCons {v = v32 _} _ (stCons {v = v64 _} p1 _)) p =
+    let e1 = eqValTypeSound i32 _ (andRight _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e1) p1))
+
+  stepSound i32Mul stNil p = absurd (none≢some p)
+  stepSound i32Mul (stCons _ stNil) p = absurd (none≢some p)
+  stepSound i32Mul (stCons {v = v32 _} _ (stCons {v = v32 _} _ st)) p =
+    safeOk (subst (λ t . StackTyped _ t) (condSomeEq p) (stCons refl st))
+  stepSound i32Mul (stCons {v = v64 _} p2 (stCons _ _)) p =
+    let e2 = eqValTypeSound i32 _ (andLeft _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e2) p2))
+  stepSound i32Mul (stCons {v = v32 _} _ (stCons {v = v64 _} p1 _)) p =
+    let e1 = eqValTypeSound i32 _ (andRight _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e1) p1))
+
+  stepSound i32Eqz stNil p = absurd (none≢some p)
+  stepSound i32Eqz (stCons {v = v32 _} _ st) p =
+    safeOk (subst (λ t . StackTyped _ t) (condSomeEq p) (stCons refl st))
+  stepSound i32Eqz (stCons {v = v64 _} p1 _) p =
+    let e1 = eqValTypeSound i32 _ (condSome p) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e1) p1))
+
+  stepSound i32Eq stNil p = absurd (none≢some p)
+  stepSound i32Eq (stCons _ stNil) p = absurd (none≢some p)
+  stepSound i32Eq (stCons {v = v32 _} _ (stCons {v = v32 _} _ st)) p =
+    safeOk (subst (λ t . StackTyped _ t) (condSomeEq p) (stCons refl st))
+  stepSound i32Eq (stCons {v = v64 _} p2 (stCons _ _)) p =
+    let e2 = eqValTypeSound i32 _ (andLeft _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e2) p2))
+  stepSound i32Eq (stCons {v = v32 _} _ (stCons {v = v64 _} p1 _)) p =
+    let e1 = eqValTypeSound i32 _ (andRight _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym e1) p1))
+
+  stepSound i64Add stNil p = absurd (none≢some p)
+  stepSound i64Add (stCons _ stNil) p = absurd (none≢some p)
+  stepSound i64Add (stCons {v = v64 _} _ (stCons {v = v64 _} _ st)) p =
+    safeOk (subst (λ t . StackTyped _ t) (condSomeEq p) (stCons refl st))
+  stepSound i64Add (stCons {v = v32 _} p2 (stCons _ _)) p =
+    let e2 = eqValTypeSound i64 _ (andLeft _ _ (condSome p)) in
+    absurd (i32≢i64 (subst (λ t . i32 ≡ t) (sym e2) p2))
+  stepSound i64Add (stCons {v = v64 _} _ (stCons {v = v32 _} p1 _)) p =
+    let e1 = eqValTypeSound i64 _ (andRight _ _ (condSome p)) in
+    absurd (i32≢i64 (subst (λ t . i32 ≡ t) (sym e1) p1))
+
+  stepSound i64Eqz stNil p = absurd (none≢some p)
+  stepSound i64Eqz (stCons {v = v64 _} _ st) p =
+    safeOk (subst (λ t . StackTyped _ t) (condSomeEq p) (stCons refl st))
+  stepSound i64Eqz (stCons {v = v32 _} p1 _) p =
+    let e1 = eqValTypeSound i64 _ (condSome p) in
+    absurd (i32≢i64 (subst (λ t . i32 ≡ t) (sym e1) p1))
+
+  stepSound select stNil p = absurd (none≢some p)
+  stepSound select (stCons _ stNil) p = absurd (none≢some p)
+  stepSound select (stCons _ (stCons _ stNil)) p = absurd (none≢some p)
+  stepSound select (stCons {v = v64 _} pc (stCons _ (stCons _ _))) p =
+    let ec = eqValTypeSound i32 _ (andLeft _ _ (condSome p)) in
+    absurd (i64≢i32 (subst (λ t . i64 ≡ t) (sym ec) pc))
+  stepSound select (stCons {v = v32 c} _ (stCons p2 (stCons p1 st))) p =
+    let bt = condSome p in
+    let eq12 = eqValTypeSound _ _ (andRight _ _ bt) in
+    let eqOut = condSomeEq p in
+    safeOk (subst (λ t . StackTyped _ t) eqOut (selectSafe c p1 p2 eq12 st))
+
+  stepSound (ifElse _ _) stNil p = absurd (none≢some p)
+  stepSound (ifElse _ _) (stCons {t = i64} _ _) p = absurd (none≢some p)
+  stepSound (ifElse _ _) (stCons {v = v64 _} {t = i32} pc _) _ = absurd (i64≢i32 pc)
+  stepSound (ifElse th el) (stCons {v = v32 c} {t = i32} _ st) p =
+    branchSound c (checkSeq th _) (checkSeq el _)
+      (λ _ e1 . runSound th st e1) (λ _ e2 . runSound el st e2) p
+
+  pub runSound : (code : Instrs) → {vs : List Val} → {ts ts' : List ValType} →
+    StackTyped vs ts → checkSeq code ts ≡ some ts' → SafeResult ts' (runSeq code vs)
+  runSound inil st p = safeOk (subst (λ t . StackTyped _ t) (someInj p) st)
+  runSound (icons i is) st p =
+    stepThenRun (checkInstr i _) (λ _ e . stepSound i st e) is (λ _ _ st1 q . runSound is st1 q) p

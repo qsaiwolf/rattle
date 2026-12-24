@@ -1,0 +1,58 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Static stack-type validation for the core wasm32 subset (W3C Wasm spec §3.3).
+
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from WasmCore.Types use Instr, Instrs, ValType, drop, eqStackType, eqValType, i32, i32Add, i32Const, i32Eq, i32Eqz, i32Mul, i32Sub, i64, i64Add, i64Const, i64Eqz, icons, ifElse, inil, nop, select
+
+-- Monadic bind for Option (keeps `checkSeq` directly structurally recursive).
+abbrev pub bindOpt : {A B : Type 0} → Option A → (A → Option B) → Option B
+bindOpt none _ = none
+bindOpt (some x) f = f x
+
+-- Check a binary op (t, t -> r).
+abbrev pub checkBin : ValType → ValType → List ValType → Option (List ValType)
+checkBin t r (t2 ∷ t1 ∷ rest) =
+  cond (eqValType t t2 && eqValType t t1) (some (r ∷ rest)) none
+checkBin _ _ _ = none
+
+-- Check a unary op (t -> r).
+abbrev pub checkUn : ValType → ValType → List ValType → Option (List ValType)
+checkUn t r (t1 ∷ rest) =
+  cond (eqValType t t1) (some (r ∷ rest)) none
+checkUn _ _ [] = none
+
+-- Validate `select` ([t, t, i32] -> [t]).
+abbrev pub checkSelect : List ValType → Option (List ValType)
+checkSelect (c ∷ t2 ∷ t1 ∷ rest) =
+  cond (eqValType i32 c && eqValType t1 t2) (some (t1 ∷ rest)) none
+checkSelect _ = none
+
+-- Validate `ifElse` branch outputs (both branches must yield identical stack types).
+abbrev pub matchBranchOut : Option (List ValType) → Option (List ValType) → Option (List ValType)
+matchBranchOut (some o1) (some o2) = cond (eqStackType o1 o2) (some o1) none
+matchBranchOut _ _ = none
+
+unfoldable mutual
+  pub checkInstr : Instr → List ValType → Option (List ValType)
+  checkInstr nop ts = some ts
+  checkInstr drop [] = none
+  checkInstr drop (_ ∷ rest) = some rest
+  checkInstr (i32Const _) ts = some (i32 ∷ ts)
+  checkInstr (i64Const _) ts = some (i64 ∷ ts)
+  checkInstr i32Add ts = checkBin i32 i32 ts
+  checkInstr i32Sub ts = checkBin i32 i32 ts
+  checkInstr i32Mul ts = checkBin i32 i32 ts
+  checkInstr i32Eqz ts = checkUn i32 i32 ts
+  checkInstr i32Eq ts = checkBin i32 i32 ts
+  checkInstr i64Add ts = checkBin i64 i64 ts
+  checkInstr i64Eqz ts = checkUn i64 i32 ts
+  checkInstr select ts = checkSelect ts
+  checkInstr (ifElse th el) (i32 ∷ rest) = matchBranchOut (checkSeq th rest) (checkSeq el rest)
+  checkInstr (ifElse _ _) _ = none
+
+  pub checkSeq : Instrs → List ValType → Option (List ValType)
+  checkSeq inil ts = some ts
+  checkSeq (icons i is) ts = bindOpt (checkInstr i ts) (λ ts1 . checkSeq is ts1)

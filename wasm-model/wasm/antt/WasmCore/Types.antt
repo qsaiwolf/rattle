@@ -1,0 +1,114 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Core WebAssembly (wasm32) value types, runtime values, stack typing, and
+-- instruction AST for the single-threaded core subset (rfcs/0076-wasm-target.md, #20).
+
+from std.Bool use Bool, false, true, false≢true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Nat use ℕ, zero, suc
+from std.Path use ap, refl, subst, ◌≡◌
+
+pub data ValType : Type 0 where
+  i32 i64 : ValType
+
+pub data Val : Type 0 where
+  v32 : ℕ → Val
+  v64 : ℕ → Val
+
+abbrev pub typeOf : Val → ValType
+typeOf (v32 _) = i32
+typeOf (v64 _) = i64
+
+abbrev pub eqValType : ValType → ValType → Bool
+eqValType i32 i32 = true
+eqValType i64 i64 = true
+eqValType i32 i64 = false
+eqValType i64 i32 = false
+
+pub eqValTypeRefl : (t : ValType) → eqValType t t ≡ true
+eqValTypeRefl i32 = refl
+eqValTypeRefl i64 = refl
+
+pub eqValTypeSound : (a b : ValType) → eqValType a b ≡ true → a ≡ b
+eqValTypeSound i32 i32 _ = refl
+eqValTypeSound i64 i64 _ = refl
+eqValTypeSound i32 i64 p = absurd (false≢true p)
+eqValTypeSound i64 i32 p = absurd (false≢true p)
+
+abbrev pub eqStackType : List ValType → List ValType → Bool
+eqStackType [] [] = true
+eqStackType (a ∷ xs) (b ∷ ys) = eqValType a b && eqStackType xs ys
+eqStackType [] (_ ∷ _) = false
+eqStackType (_ ∷ _) [] = false
+
+pub andLeft : (a b : Bool) → (a && b) ≡ true → a ≡ true
+andLeft true _ _ = refl
+andLeft false _ p = absurd (false≢true p)
+
+pub andRight : (a b : Bool) → (a && b) ≡ true → b ≡ true
+andRight true _ p = p
+andRight false _ p = absurd (false≢true p)
+
+pub eqStackTypeSound : (xs ys : List ValType) → eqStackType xs ys ≡ true → xs ≡ ys
+eqStackTypeSound [] [] _ = refl
+eqStackTypeSound [] (_ ∷ _) p = absurd (false≢true p)
+eqStackTypeSound (_ ∷ _) [] p = absurd (false≢true p)
+eqStackTypeSound (a ∷ xs) (b ∷ ys) p =
+  let ea : a ≡ b = eqValTypeSound a b (andLeft (eqValType a b) (eqStackType xs ys) p) in
+  let es : xs ≡ ys = eqStackTypeSound xs ys (andRight (eqValType a b) (eqStackType xs ys) p) in
+  subst (λ x . (a ∷ xs) ≡ (x ∷ ys)) ea (ap (λ zs . a ∷ zs) es)
+
+abbrev pub eqNat : ℕ → ℕ → Bool
+eqNat zero zero = true
+eqNat (suc a) (suc b) = eqNat a b
+eqNat zero (suc _) = false
+eqNat (suc _) zero = false
+
+abbrev pub addNat : ℕ → ℕ → ℕ
+addNat zero b = b
+addNat (suc a) b = suc (addNat a b)
+
+abbrev pub mulNat : ℕ → ℕ → ℕ
+mulNat zero _ = zero
+mulNat (suc a) b = addNat b (mulNat a b)
+
+abbrev pub subNat : ℕ → ℕ → ℕ
+subNat a zero = a
+subNat zero (suc _) = zero
+subNat (suc a) (suc b) = subNat a b
+
+abbrev pub eqzNat : ℕ → ℕ
+eqzNat zero = suc zero
+eqzNat (suc _) = zero
+
+abbrev pub boolToI32 : Bool → ℕ
+boolToI32 true = suc zero
+boolToI32 false = zero
+
+-- Core wasm32 instruction subset with structured if/else control flow.
+-- Uses a mutually recursive `Instrs` list (no nested recursion inside `List`).
+mutual
+  pub data Instr : Type 0 where
+    nop : Instr
+    drop : Instr
+    i32Const : ℕ → Instr
+    i64Const : ℕ → Instr
+    i32Add : Instr
+    i32Sub : Instr
+    i32Mul : Instr
+    i32Eqz : Instr
+    i32Eq : Instr
+    i64Add : Instr
+    i64Eqz : Instr
+    select : Instr
+    ifElse : Instrs → Instrs → Instr
+
+  pub data Instrs : Type 0 where
+    inil : Instrs
+    icons : Instr → Instrs → Instrs
+
+-- Inductive typing judgment relating a runtime stack to its static stack type.
+pub data StackTyped : List Val → List ValType → Type 0 where
+  stNil : StackTyped [] []
+  stCons : {v : Val} → {vs : List Val} → {t : ValType} → {ts : List ValType} →
+    typeOf v ≡ t → StackTyped vs ts → StackTyped (v ∷ vs) (t ∷ ts)

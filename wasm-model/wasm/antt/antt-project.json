@@ -1,0 +1,7 @@
+{
+  "name": "WasmCore",
+  "src": "WasmCore",
+  "mounts": {
+    "std": "../../../antt/lib"
+  }
+}
