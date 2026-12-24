@@ -77,10 +77,7 @@ fn check(fields: &[Header], section: Section) -> Result<(), Malformed> {
         if is_refused
             || name.is_empty()
             || !name.iter().all(|it| is_name_byte(*it))
-            || value.iter().any(|it| {
-                matches!(it, b'\0' | b'\r' | b'\n')
-                    || matches!(*it, b'\x01'..=b'\x08' | b'\x0b' | b'\x0c' | b'\x0e'..=b'\x1f' | b'\x7f')
-            })
+            || value.iter().any(|it| (*it < b' ' && *it != b'\t') || *it == 0x7f)
             || is_blank(value.first())
             || is_blank(value.last())
         {

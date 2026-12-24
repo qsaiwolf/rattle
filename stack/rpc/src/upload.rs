@@ -32,13 +32,10 @@ use crate::{Check, Context, Error, Format, Mismatch, Outcome, State, Transport, 
 use http::response::Response;
 use server::Call;
 use std::any::Any;
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::BuildHasher;
 use std::io::{self, ErrorKind, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -112,30 +109,43 @@ struct Open {
     received: u64,
     body: Option<JoinHandle<Outcome>>,
     touched: Instant,
+    in_flight: bool,
 }
 
 /// The uploads of one function.
 pub(crate) struct Uploads {
     run: UploadRun,
     open: Mutex<HashMap<String, Arc<Mutex<Open>>>>,
-    random: RandomState,
-    count: AtomicU64,
 }
 
 impl Uploads {
     pub(crate) fn new(run: UploadRun) -> Uploads {
-        Uploads { run, open: Mutex::new(HashMap::new()), random: RandomState::new(), count: AtomicU64::new(0) }
+        Uploads { run, open: Mutex::new(HashMap::new()) }
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, Arc<Mutex<Open>>>> {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 128 bits that cannot be told from random: SipHash under the
-    /// process's secret keys, of a counter.
-    fn new_id(&self) -> String {
-        let n = self.count.fetch_add(2, Ordering::Relaxed);
-        format!("{:016x}{:016x}", self.random.hash_one(n), self.random.hash_one(n + 1))
+    /// 128 random bits from the OS CSPRNG.
+    fn new_id(&self) -> Result<String, crypto::random::Error> {
+        let bytes = crypto::random::array::<16>()?;
+        let mut id = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut id, "{b:02x}");
+        }
+        Ok(id)
+    }
+}
+
+struct InFlightGuard<'a>(&'a Mutex<Open>, bool);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            lock(self.0).in_flight = false;
+        }
     }
 }
 
@@ -191,18 +201,29 @@ pub(crate) fn answer(call: &Call, checks: &[Check], state: &Arc<State>, uploads:
             Ok(started) => started,
             Err(m) => return Response::text(400, &format!("bad arguments: {}", m.0)),
         };
+        let id = match uploads.new_id() {
+            Ok(id) => id,
+            Err(_) => return Response::text(500, "internal server error"),
+        };
         let mut open = uploads.open();
         // Uploads whose body returned and that nobody has ended in `IDLE`
         // are dropped; so are those whose client went quiet that long.
-        open.retain(|_, upload| lock(upload).touched.elapsed() < IDLE * 2);
+        // Never block on an upload currently handing off a piece.
+        open.retain(|_, upload| match upload.try_lock() {
+            Ok(it) => it.in_flight || it.touched.elapsed() < IDLE * 2,
+            Err(TryLockError::Poisoned(e)) => {
+                let it = e.into_inner();
+                it.in_flight || it.touched.elapsed() < IDLE * 2
+            }
+            Err(TryLockError::WouldBlock) => true,
+        });
         if open.len() >= MAX_UPLOADS {
             return Response::text(503, "too many uploads at once");
         }
         let (sender, parts) = sync_channel(1);
         let upload = Upload { parts, held: Vec::new(), at: 0, ended: false, state: state.clone() };
         let body = std::thread::spawn(move || started(upload));
-        let id = uploads.new_id();
-        open.insert(id.clone(), Arc::new(Mutex::new(Open { parts: sender, received: 0, body: Some(body), touched: Instant::now() })));
+        open.insert(id.clone(), Arc::new(Mutex::new(Open { parts: sender, received: 0, body: Some(body), touched: Instant::now(), in_flight: false })));
         return answer_with(cx, "ok", Value::String(id));
     }
     let Some(upload) = uploads.open().get(&field).cloned() else {
@@ -217,11 +238,23 @@ pub(crate) fn answer(call: &Call, checks: &[Check], state: &Arc<State>, uploads:
             if call.body.len() > PART {
                 return Response::text(413, "a part is at most rpc::upload::PART bytes");
             }
+            let parts = {
+                let mut open = lock(&upload);
+                if open.in_flight {
+                    return Response::text(409, "a part is already being sent");
+                }
+                if offset != open.received {
+                    return Response::text(409, &format!("the upload has {} bytes", open.received));
+                }
+                open.in_flight = true;
+                open.parts.clone()
+            };
+            let mut guard = InFlightGuard(&upload, true);
+            let sent = hand(&parts, Piece::Bytes(call.body.to_vec()));
             let mut open = lock(&upload);
-            if offset != open.received {
-                return Response::text(409, &format!("the upload has {} bytes", open.received));
-            }
-            match hand(&open.parts, Piece::Bytes(call.body.to_vec())) {
+            open.in_flight = false;
+            guard.1 = false;
+            match sent {
                 None => return Response::text(409, "the upload has ended"),
                 Some(Err(())) => return Response::text(503, "the function is not reading"),
                 Some(Ok(())) => {}
@@ -233,12 +266,24 @@ pub(crate) fn answer(call: &Call, checks: &[Check], state: &Arc<State>, uploads:
             answer_with(cx, "ok", received.to_value())
         }
         (None, Some(Some(total))) => {
+            let parts = {
+                let mut open = lock(&upload);
+                if open.in_flight {
+                    return Response::text(409, "a part is already being sent");
+                }
+                if total != open.received {
+                    return Response::text(409, &format!("the upload has {} bytes", open.received));
+                }
+                open.in_flight = true;
+                open.parts.clone()
+            };
+            let mut guard = InFlightGuard(&upload, true);
+            let sent = hand(&parts, Piece::End);
             let mut open = lock(&upload);
-            if total != open.received {
-                return Response::text(409, &format!("the upload has {} bytes", open.received));
-            }
+            open.in_flight = false;
+            guard.1 = false;
             // A body that returned early has no reader: its result is the answer.
-            if hand(&open.parts, Piece::End) == Some(Err(())) {
+            if sent == Some(Err(())) {
                 return Response::text(503, "the function is not reading");
             }
             let Some(body) = open.body.take() else { return Response::text(409, "the upload has ended") };

@@ -189,3 +189,125 @@ fn a_quiet_client_makes_the_body_read_fail() {
         assert_eq!(crate::read_answer::<u64, String>(crate::Format::Json, &end.body), Err(Error::Failed("no part came in time".to_string())));
     });
 }
+
+#[test]
+fn upload_ids_are_distinct_hex_and_stalled_part_does_not_block_start() {
+    let uploads = super::Uploads::new(Box::new(|_| Ok(Box::new(|_| crate::Outcome::Ok(crate::Value::Null)))));
+    let a = uploads.new_id().unwrap();
+    let b = uploads.new_id().unwrap();
+    assert_eq!((a.len(), b.len()), (32, 32));
+    assert_ne!(a, b);
+    assert!(a.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    assert!(b.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    // Concurrent part returns 409 while another part is in flight, and `start` does not block.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(Some(release_rx));
+    let uploads = std::sync::Arc::new(super::Uploads::new(Box::new(move |_| {
+        let entered_tx = entered_tx.clone();
+        let rx = release_rx.lock().unwrap().take();
+        Ok(Box::new(move |mut upload| {
+            if let Some(rx) = rx {
+                let _ = entered_tx.send(());
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+            let mut buf = Vec::new();
+            let _ = upload.read_to_end(&mut buf);
+            crate::Outcome::Ok(crate::Value::Null)
+        }))
+    })));
+    let state = std::sync::Arc::new(crate::State::new());
+    let call_with = |headers: Vec<(String, String)>, body: &'static [u8]| {
+        let request = http::request::Request {
+            method: "POST".to_string(),
+            path: crate::path("held"),
+            query: None,
+            version: (1, 1),
+            headers,
+        };
+        (request, body)
+    };
+    let answer = |req: &http::request::Request, body: &[u8]| {
+        let call = server::Call { request: req, params: Vec::new(), body, peer: None };
+        super::answer(&call, &[], &state, &uploads)
+    };
+
+    let (start_req, start_body) = call_with(
+        vec![("content-type".into(), "application/json".into()), ("rpc-upload".into(), "start".into())],
+        b"[]",
+    );
+    let started = answer(&start_req, start_body);
+    assert_eq!(started.status, 200);
+    let id: String = crate::read_answer::<String, String>(crate::Format::Json, &started.body).unwrap();
+
+    // Wait until the upload body thread has started (it still has not called `read`).
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // part0 fills the capacity-1 channel immediately and returns 200.
+    let (p0_req, p0_body) = call_with(
+        vec![
+            ("content-type".into(), "application/octet-stream".into()),
+            ("rpc-upload".into(), id.clone()),
+            ("rpc-offset".into(), "0".into()),
+        ],
+        b"a",
+    );
+    assert_eq!(answer(&p0_req, p0_body).status, 200);
+
+    // part1 enters `hand()` and waits with `in_flight = true` because the body has not drained part0 yet.
+    let uploads_p1 = std::sync::Arc::clone(&uploads);
+    let state_p1 = std::sync::Arc::clone(&state);
+    let id_p1 = id.clone();
+    let p1 = std::thread::spawn(move || {
+        let req = http::request::Request {
+            method: "POST".to_string(),
+            path: crate::path("held"),
+            query: None,
+            version: (1, 1),
+            headers: vec![
+                ("content-type".into(), "application/octet-stream".into()),
+                ("rpc-upload".into(), id_p1),
+                ("rpc-offset".into(), "1".into()),
+            ],
+        };
+        let call = server::Call { request: &req, params: Vec::new(), body: b"b", peer: None };
+        super::answer(&call, &[], &state_p1, &uploads_p1)
+    });
+
+    // Wait until part1 sets `in_flight = true`.
+    let handle = uploads.open().get(&id).cloned().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !super::lock(&handle).in_flight {
+        assert!(std::time::Instant::now() < deadline, "part1 never became in_flight");
+        std::thread::yield_now();
+    }
+
+    // A racing part gets 409 immediately.
+    let (race_req, race_body) = call_with(
+        vec![
+            ("content-type".into(), "application/octet-stream".into()),
+            ("rpc-upload".into(), id.clone()),
+            ("rpc-offset".into(), "1".into()),
+        ],
+        b"c",
+    );
+    let race = answer(&race_req, race_body);
+    assert_eq!((race.status, race.body.as_slice()), (409, &b"a part is already being sent"[..]));
+
+    // A concurrent `start` is never blocked and keeps the in-flight upload alive.
+    let t0 = std::time::Instant::now();
+    let start2 = answer(&start_req, start_body);
+    assert_eq!(start2.status, 200);
+    assert!(t0.elapsed() < IDLE, "start blocked behind another upload: {:?}", t0.elapsed());
+
+    // Release the body so part1 completes cleanly (wait for IDLE? No, release immediately).
+    let _ = release_tx.send(());
+    let p1_resp = p1.join().unwrap();
+    assert_eq!(p1_resp.status, 200);
+    assert!(!super::lock(&handle).in_flight);
+    let (end_req, end_body) = call_with(
+        vec![("rpc-upload".into(), id), ("rpc-end".into(), "2".into())],
+        b"",
+    );
+    assert_eq!(answer(&end_req, end_body).status, 200);
+}

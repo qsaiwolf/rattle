@@ -136,4 +136,7 @@ fn a_download_cut_before_its_end_is_an_error_not_a_short_file() {
     // A frame larger than a piece is refused, not read.
     let big = [vec![b'b'], ((PIECE + 1) as u32).to_be_bytes().to_vec()].concat();
     assert_eq!(reader(big).read(&mut [0u8; 8]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    // A zero-length DATA frame is refused instead of looping forever.
+    let zero = vec![b'b', 0, 0, 0, 0];
+    assert_eq!(reader(zero).read(&mut [0u8; 8]).unwrap_err().kind(), io::ErrorKind::InvalidData);
 }

@@ -253,3 +253,40 @@ fn the_client_imports_only_what_the_renderer_it_is_served_with_exports() {
     }
     assert!(crate::CLIENT.contains("from \"./ui.js\""));
 }
+
+#[test]
+fn new_ids_are_distinct_hex_and_failed_send_removes_created_session() {
+    use std::io::{self, Read, Write};
+    use ws::connection::Connection;
+    use ws::decode::Limits;
+
+    let a = crate::id::new().unwrap();
+    let b = crate::id::new().unwrap();
+    assert_ne!(a, b);
+    assert!(crate::id::is_id(&a), "{a}");
+    assert!(crate::id::is_id(&b), "{b}");
+
+    // Client-masked text frame carrying `{}` (zero mask key).
+    struct FailWrite {
+        input: io::Cursor<[u8; 8]>,
+    }
+    impl Read for FailWrite {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+    impl Write for FailWrite {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed before first frame"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let live = Live::<Counter>::new(|| 0).limits(Duration::from_secs(60), 1);
+    let stream = FailWrite { input: io::Cursor::new([0x81, 0x82, 0, 0, 0, 0, b'{', b'}']) };
+    let mut socket = Socket::new(stream, Connection::server(Limits::new(crate::MAX_MESSAGE)), Vec::new());
+    live.drive(&mut socket);
+    assert_eq!(live.sessions(), 0, "a failed initial send must remove the newly created session");
+}

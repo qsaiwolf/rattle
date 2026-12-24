@@ -9,7 +9,7 @@
 //! `max_headers` fields is refused, never cut; the answer's HTTP version,
 //! (1, 1) or (1, 0), is read from the status line by `version_of`; the
 //! body length follows
-//! RFC 9112 section 6.3: none for HEAD, 204 and 304, `Content-Length` when
+//! RFC 9112 section 6.3: none for HEAD, 1xx, 204 and 304, `Content-Length` when
 //! it is a single number, chunked when that is the only transfer coding,
 //! else the connection's end; a `Content-Length` beside `Transfer-Encoding`,
 //! two different ones, a bad one or any other transfer coding is refused, so
@@ -129,7 +129,7 @@ pub enum Framing {
 
 /// Where the body of the answer to a `method` request ends.
 pub fn framing(method: &str, head: &Head, options: &Options) -> Result<Framing, Error> {
-    if method == "HEAD" || head.status == 204 || head.status == 304 {
+    if method == "HEAD" || matches!(head.status, 100..=199 | 204 | 304) {
         return Ok(Framing::None);
     }
     let named = |name: &'static str| head.headers.iter().filter(move |(n, _)| n.eq_ignore_ascii_case(name));

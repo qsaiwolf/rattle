@@ -176,3 +176,21 @@ test("a newer queued input on the same field still defers restoring it", () => {
     assert.deepEqual(globalThis.__synced, [field], "the last input's answer restores the server's view");
     stop();
 });
+
+test("closing because the session moved stops reconnecting", () => {
+    reset();
+    connect(host, url, {retry: 250});
+    assert.equal(FakeSocket.instances.length, 1);
+    FakeSocket.instances[0].onclose({code: 1000, reason: "the session moved"});
+    assert.equal(timers.size, 0, "a moved session scheduled a retry");
+    runTimers();
+    assert.equal(FakeSocket.instances.length, 1, "a moved session opened another socket");
+
+    // Ordinary closes (different code or reason) still reconnect.
+    for (const event of [{code: 1000, reason: "bye"}, {code: 1006, reason: "the session moved"}]) {
+        reset();
+        connect(host, url, {retry: 250});
+        FakeSocket.instances[0].onclose(event);
+        assert.equal(timers.size, 1, `close ${JSON.stringify(event)} stopped reconnecting`);
+    }
+});

@@ -160,7 +160,7 @@ impl Read for Reader {
             self.exact(&mut head)?;
             let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
             match head[0] {
-                DATA if length <= PIECE => self.left = length,
+                DATA if (1..=PIECE).contains(&length) => self.left = length,
                 FAILED if length <= MAX_TEXT => {
                     let mut text = vec![0u8; length];
                     self.exact(&mut text)?;

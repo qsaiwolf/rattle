@@ -292,7 +292,7 @@ fn malformed_requests_are_refused() {
 fn bad_fields_are_refused_in_each_section() {
     for bad in [
         "X=y", "=y", "a b=y", "a:b=y", "é=y",
-        "x=a\nb", "x=a\rb", "x=a\0b", "x=a\x01b", "x=a\x0bb", "x=a\x7fb", "x= a", "x=a ", "x=\ta",
+        "x=a\nb", "x=a\rb", "x=a\0b", "x=a\u{1}b", "x=a\u{b}b", "x=a\u{c}b", "x=a\u{1f}b", "x=a\u{7f}b", "x= a", "x=a ", "x=\ta",
         "connection=close", "keep-alive=1", "proxy-connection=x", "transfer-encoding=chunked", "upgrade=h2c",
         "te=gzip", "content-length=", "content-length=-1", "content-length=+1", "content-length=1, 1",
         "content-length=18446744073709551616", "content-length=1|content-length=2",

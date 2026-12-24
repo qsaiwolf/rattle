@@ -94,9 +94,22 @@ fn responses_carry_the_real_length_and_refuse_split_headers() {
         text,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-A: 1\r\nContent-Length: 3\r\n\r\nhé"
     );
-    for (name, value) in [("X", "a\r\nSet-Cookie: s=1"), ("X", "a\nb"), ("X\r\nY", "1"), ("", "1"), ("content-length", "9")] {
-        assert_eq!(Response::new(200).header(name, value), Err(BadHeader(name.to_string())), "{name:?}");
+    for (name, value) in [
+        ("X", "a\r\nSet-Cookie: s=1"),
+        ("X", "a\nb"),
+        ("X", "a\0b"),
+        ("X", "a\u{1}b"),
+        ("X", "a\u{b}b"),
+        ("X", "a\u{c}b"),
+        ("X", "a\u{1f}b"),
+        ("X", "a\u{7f}b"),
+        ("X\r\nY", "1"),
+        ("", "1"),
+        ("content-length", "9"),
+    ] {
+        assert_eq!(Response::new(200).header(name, value), Err(BadHeader(name.to_string())), "{name:?} {value:?}");
     }
+    assert!(Response::new(200).header("X", "a\tb").is_ok());
 }
 
 #[test]

@@ -3,8 +3,9 @@
 //! Owns: `Response` and `to_bytes`.
 //! Never absorbs: writing to the socket, which is `server`.
 //! The properties it keeps, tested in `tests.rs`: a header name or value
-//! that could end the line (CR, LF) is refused when it is added, so no
-//! caller can split one response into two; `Content-Length` is always the
+//! that could end the line (CR, LF) or carries any control byte other than
+//! HTAB (RFC 9110 section 5.5) is refused when it is added, so no caller can
+//! split one response into two; `Content-Length` is always the
 //! body's real length and is never taken from the caller, and neither is
 //! `Transfer-Encoding`; a `HEAD` answer, 1xx, 204, 205 and 304 have no body;
 //! 204 and 304 have no `Content-Length`, and 205 has `Content-Length: 0`;
@@ -228,12 +229,13 @@ impl Response {
         response
     }
 
-    /// Adds a header, refusing one that would break the response.
+    /// Adds a header, refusing one that would break the response (including
+    /// any control byte other than HTAB, RFC 9110 section 5.5).
     pub fn header(mut self, name: &str, value: &str) -> Result<Response, BadHeader> {
-        let ends_line = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+        let has_control = |s: &str| s.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f);
         let token = !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
-        if !token || ends_line(value) || name.eq_ignore_ascii_case("content-length")
+        if !token || has_control(value) || name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("transfer-encoding")
         {
             return Err(BadHeader(name.to_string()));

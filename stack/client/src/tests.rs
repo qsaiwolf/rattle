@@ -306,6 +306,9 @@ fn the_body_ends_where_the_status_method_and_fields_say() {
     // No body, whatever the fields say.
     assert_eq!(framed("HEAD", 200, &length), Ok(Framing::None));
     assert_eq!(framed("HEAD", 200, &chunked), Ok(Framing::None));
+    assert_eq!(framed("GET", 100, &length), Ok(Framing::None));
+    assert_eq!(framed("GET", 103, &chunked), Ok(Framing::None));
+    assert_eq!(framed("GET", 199, &[]), Ok(Framing::None));
     assert_eq!(framed("GET", 204, &length), Ok(Framing::None));
     assert_eq!(framed("GET", 304, &chunked), Ok(Framing::None));
     assert_eq!(framed("GET", 304, &[("Content-Length", "x"), ("Transfer-Encoding", "gzip")]), Ok(Framing::None));
