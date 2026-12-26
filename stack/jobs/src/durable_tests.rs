@@ -554,3 +554,29 @@ fn compaction_does_not_follow_a_symlink() {
     drop(q);
     assert_eq!(Durable::open(&path).unwrap().pending(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn compaction_preserves_journal_permissions_and_reuses_leftover_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir("compact-mode");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    q.enqueue("a", b"secret", 1).unwrap();
+    q.compact().unwrap();
+    let mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // A longer, wider-permission leftover regular `.compact` file is truncated,
+    // restricted back to the journal's mode, and replaced cleanly.
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+    std::fs::write(&tmp, vec![b'x'; 4096]).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    q.compact().unwrap();
+    let reused_mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(reused_mode, 0o600);
+    drop(q);
+    assert_eq!(Durable::open(&path).unwrap().pending(), 1);
+}

@@ -327,7 +327,7 @@ impl Durable {
             return Err(broken_error());
         }
         let tmp = with_suffix(&self.path, ".compact");
-        let (mut out, created) = open_compact(&tmp)?;
+        let mut out = open_compact(&tmp, &self.path)?;
         let write_res = (|| -> std::io::Result<()> {
             for entry in &self.entries {
                 if entry.state == State::Done {
@@ -343,9 +343,9 @@ impl Durable {
         })();
         drop(out);
         if let Err(e) = write_res {
-            if created {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            // Keep `tmp` in place rather than unlinking it after acquisition:
+            // the next `compact` reuses and truncates it, and a concurrent queue
+            // that opened the same path under a different lock never loses it.
             return Err(Error::Io(e));
         }
         std::fs::rename(&tmp, &self.path)?;
@@ -421,14 +421,14 @@ fn no_follow_flag() -> i32 {
         0x0100
     }
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "android"),
         any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
     ))]
     {
         0x8000
     }
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "android"),
         not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))
     ))]
     {
@@ -437,18 +437,25 @@ fn no_follow_flag() -> i32 {
 }
 
 /// Opens `path` for writing a compacted journal without following symlinks
-/// and without removing any pre-existing file. Returns `(file, created)` so
-/// callers only unlink `path` on a write failure if this call created it.
-fn open_compact(path: &Path) -> std::io::Result<(File, bool)> {
+/// and without removing any pre-existing file. On Unix, a newly created file
+/// inherits the permission bits of `source` so compaction never widens access.
+fn open_compact(path: &Path, source: &Path) -> std::io::Result<File> {
     let mut create = OpenOptions::new();
     create.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
+    let source_mode = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         create.custom_flags(no_follow_flag());
-    }
+        let mode = std::fs::symlink_metadata(source).ok().map(|m| m.permissions().mode() & 0o777);
+        if let Some(mode) = mode {
+            create.mode(mode);
+        }
+        mode
+    };
+    #[cfg(not(unix))]
+    let _ = source;
     match create.open(path) {
-        Ok(file) => Ok((file, true)),
+        Ok(file) => Ok(file),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let meta = std::fs::symlink_metadata(path)?;
             if !meta.file_type().is_file() {
@@ -464,7 +471,13 @@ fn open_compact(path: &Path) -> std::io::Result<(File, bool)> {
                 use std::os::unix::fs::OpenOptionsExt;
                 reuse.custom_flags(no_follow_flag());
             }
-            Ok((reuse.open(path)?, false))
+            let file = reuse.open(path)?;
+            #[cfg(unix)]
+            if let Some(mode) = source_mode {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(file)
         }
         Err(e) => Err(e),
     }
