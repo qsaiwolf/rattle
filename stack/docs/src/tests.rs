@@ -177,6 +177,20 @@ fn a_missing_module_file_stops_the_run_before_any_page() {
     assert_eq!(run::generate(&dir, &out).unwrap(), ["index.html", "k.both.html", "search-index.js", "search.js"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_output_path_into_src_is_refused() {
+    let dir = folder("symlink-out").join("k");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let link = dir.join("link-to-src");
+    std::os::unix::fs::symlink(dir.join("src"), &link).unwrap();
+    let out = link.join("doc");
+    let error = run::generate(&dir, &out).unwrap_err();
+    assert!(error.contains("inside the crate's src"), "{error}");
+    assert!(!dir.join("src/doc").exists());
+}
+
 fn path(text: &str) -> Vec<String> {
     text.split("::").filter(|w| !w.is_empty()).map(|w| w.to_string()).collect()
 }
