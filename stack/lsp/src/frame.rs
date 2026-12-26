@@ -59,16 +59,9 @@ pub fn read(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         return Err(invalid("a message that is too long"));
     }
     let mut body = Vec::new();
-    let mut left = length;
-    let mut chunk = [0u8; 65_536];
-    while left > 0 {
-        let want = left.min(chunk.len());
-        let got = input.read(&mut chunk[..want])?;
-        if got == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated body"));
-        }
-        body.extend_from_slice(&chunk[..got]);
-        left -= got;
+    input.by_ref().take(length as u64).read_to_end(&mut body)?;
+    if body.len() != length {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated body"));
     }
     Ok(Some(body))
 }

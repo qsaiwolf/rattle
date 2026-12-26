@@ -1,10 +1,13 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 use std::{env, fs, io, process};
 
 use json::Value;
@@ -14,6 +17,7 @@ use crate::lexer::{lex, Kind};
 use crate::lookup::{completions, definitions, Found};
 use crate::place::{path_of, uri_of, Lines};
 use crate::report::{problems, Place};
+#[cfg(unix)]
 use crate::shadow::Shadow;
 use crate::source::Source;
 use crate::symbols::{symbols, Symbol};
@@ -101,6 +105,48 @@ fn a_message_is_read_back_and_a_bad_header_is_refused() {
     for bad in ["\r\n", "Content-Length: x\r\n\r\n", "no colon\r\n\r\n", "Content-Length: 5\r\n\r\nabc", &long, &endless] {
         assert!(frame::read(&mut io::Cursor::new(bad.as_bytes())).is_err(), "{bad:.40}");
     }
+    assert_eq!(frame::read(&mut io::Cursor::new(long.as_bytes())).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(frame::read(&mut io::Cursor::new(&b"Content-Length: 5\r\n\r\nabc"[..])).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn a_body_read_retries_after_an_interrupted_read() {
+    struct Interrupting {
+        data: Vec<u8>,
+        pos: usize,
+        interrupted: bool,
+    }
+    impl io::Read for Interrupting {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted && self.pos > 0 && buf.len() > 1 {
+                self.interrupted = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+            }
+            let left = &self.data[self.pos..];
+            let n = left.len().min(buf.len()).min(2);
+            buf[..n].copy_from_slice(&left[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl io::BufRead for Interrupting {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Ok(&self.data[self.pos..])
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos += amt;
+        }
+    }
+    let raw = b"Content-Length: 10\r\n\r\n{\"id\":123}".to_vec();
+    let mut input = Interrupting { data: raw, pos: 0, interrupted: false };
+    let body = frame::read(&mut input).unwrap().unwrap();
+    assert!(input.interrupted);
+    assert_eq!(body, br#"{"id":123}"#);
+    assert!(frame::read(&mut input).unwrap().is_none());
+
+    let short = b"Content-Length: 10\r\n\r\n{\"id\":1".to_vec();
+    let mut truncated = Interrupting { data: short, pos: 0, interrupted: false };
+    assert_eq!(frame::read(&mut truncated).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 }
 
 #[test]
@@ -577,12 +623,14 @@ impl Editor {
         self.tell("textDocument/didOpen", path, &format!(r#","text":{text}}}"#));
     }
 
+    #[cfg(unix)]
     fn change(&mut self, path: &str, text: &str) {
         let text = json::encode(&Value::String(text.to_owned()));
         self.tell("textDocument/didChange", path, &format!(r#"}},"contentChanges":[{{"text":"no"}},{{"text":{text}}}]"#));
     }
 
     /// Starts the check that is due.
+    #[cfg(unix)]
     fn start(&mut self) {
         assert_eq!(self.server.tick(self.now), [], "nothing starts before the pause");
         self.now += PAUSE + Duration::from_secs(1);
@@ -590,6 +638,7 @@ impl Editor {
     }
 
     /// What the check that is due led to, as text.
+    #[cfg(unix)]
     fn check(&mut self) -> Vec<String> {
         self.now += PAUSE + Duration::from_secs(1);
         let end = Instant::now() + Duration::from_secs(30);
