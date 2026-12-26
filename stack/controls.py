@@ -3663,6 +3663,10 @@ CONTROLS = [
      "const PREFIX = BASE + SCOPE.length + \\\":\\\" + SCOPE + \\\"-\\\";",
      "const PREFIX = BASE;",
      "the_worker_deletes_only_its_own_older_caches_and_keeps_other_origins_out"),
+    ("ui-pwa", "ui-pwa/src/lib.rs",
+     'pub const CACHE_PREFIX: &str = "ui-pwa2-";',
+     'pub const CACHE_PREFIX: &str = "ui-pwa-";',
+     "the_worker_deletes_only_its_own_older_caches_and_keeps_other_origins_out"),
     # Every rule's value is looked for from the start of the sheet again.
     ("assets", 'assets/src/css.rs',
      "kept[start..end].iter().any(|t| raw_function(t))",

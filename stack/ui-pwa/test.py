@@ -155,6 +155,52 @@ def check_mixed_version(program, tmp):
         server.stop()
 
 
+def check_legacy_after_scoped(program, tmp):
+    """A legacy worker activating under /b/ after /a/ upgraded must preserve /a/'s cache."""
+    mixed = tmp / "reverse-mixed"
+    app_a = mixed / "a"
+    app_b = mixed / "b"
+    app_a.mkdir(parents=True)
+    app_b.mkdir(parents=True)
+
+    for folder, label in ((app_a, "a-v1"), (app_b, "b-v1")):
+        (folder / "index.html").write_text(INDEX)
+        (folder / "app.js").write_text(f'export const text = "{label}";\n')
+        shutil.copy(HERE / "pwa.js", folder / "pwa.js")
+
+    write_worker(program, app_a)
+    (app_b / "manifest.webmanifest").write_text(
+        '{"name":"Legacy App B","start_url":"./","scope":"./","display":"standalone"}'
+    )
+    (app_b / "sw.js").write_text(LEGACY_WORKER)
+
+    server = Site(mixed)
+    chrome = Chrome(tmp / "profile-reverse-mixed")
+    try:
+        origin = f"http://127.0.0.1:{server.port}"
+        chrome.page("Runtime.enable")
+        chrome.page("Page.navigate", {"url": f"{origin}/a/index.html"})
+        chrome.wait("document.getElementById('out')?.textContent", "a-v1", "scoped /a/ load")
+        chrome.wait("navigator.serviceWorker.ready.then(() => !!navigator.serviceWorker.controller)",
+                    True, "scoped /a/ worker controls page")
+
+        chrome.page("Page.navigate", {"url": f"{origin}/b/index.html"})
+        chrome.wait("document.getElementById('out')?.textContent", "b-v1", "legacy /b/ load")
+        chrome.wait("navigator.serviceWorker.ready.then(() => !!navigator.serviceWorker.controller)",
+                    True, "legacy /b/ worker controls page")
+        chrome.wait("caches.keys().then((k) => k.length)", 2, "both scoped /a/ and legacy /b/ caches kept")
+
+        server.stop()
+        chrome.page("Page.navigate", {"url": f"{origin}/a/index.html"})
+        chrome.wait("document.getElementById('out')?.textContent", "a-v1", "scoped /a/ offline after legacy /b/ activation")
+        chrome.page("Page.navigate", {"url": f"{origin}/a/never-cached"})
+        chrome.wait("document.getElementById('out')?.textContent", "a-v1", "scoped /a/ offline shell after legacy /b/ activation")
+        print("ok legacy /b/ activation preserves upgraded /a/ offline cache")
+    finally:
+        chrome.close()
+        server.stop()
+
+
 def main():
     # Chrome's children may still write to its profile for a moment after it was killed.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -208,6 +254,7 @@ def main():
             server.stop()
 
         check_mixed_version(program, tmp)
+        check_legacy_after_scoped(program, tmp)
     return 0
 
 

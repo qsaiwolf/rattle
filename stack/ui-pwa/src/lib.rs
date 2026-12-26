@@ -31,8 +31,10 @@ use json::Value;
 pub const WORKER: &str = "sw.js";
 /// The manifest's file name in the site's folder.
 pub const MANIFEST: &str = "manifest.webmanifest";
-/// Every cache the worker makes starts with this, so it deletes no other.
-pub const CACHE_PREFIX: &str = "ui-pwa-";
+/// Every cache the worker makes starts with this. It does not share the legacy
+/// `"ui-pwa-"` prefix so an older worker activating later on the same origin
+/// (during a staggered rollout or rollback) cannot delete this worker's cache.
+pub const CACHE_PREFIX: &str = "ui-pwa2-";
 
 /// How the installed app is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

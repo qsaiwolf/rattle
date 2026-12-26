@@ -157,7 +157,8 @@ fn write_refuses_and_writes_nothing_when_a_listing_is_wrong() {
 #[test]
 fn the_worker_deletes_only_its_own_older_caches_and_keeps_other_origins_out() {
     let sw = worker("0123456789abcdef", &["index.html".into()], "index.html");
-    assert!(sw.contains(r#"const BASE = "ui-pwa-";"#), "{sw}");
+    assert!(sw.contains(r#"const BASE = "ui-pwa2-";"#), "{sw}");
+    assert!(!CACHE_PREFIX.starts_with("ui-pwa-"), "must not match legacy activator prefix: {CACHE_PREFIX}");
     assert!(sw.contains(r#"const SCOPE = self.registration.scope;"#), "{sw}");
     assert!(sw.contains(r#"const PREFIX = BASE + SCOPE.length + ":" + SCOPE + "-";"#), "{sw}");
     assert!(sw.contains(r#"const CACHE = PREFIX + "0123456789abcdef";"#), "{sw}");
@@ -171,4 +172,6 @@ fn the_worker_deletes_only_its_own_older_caches_and_keeps_other_origins_out() {
     let a = scope_prefix("https://example.test/a/");
     let ab_cache = format!("{}0123456789abcdef", scope_prefix("https://example.test/a/-b/"));
     assert!(!ab_cache.starts_with(&a), "{ab_cache} matched {a}");
+    // A legacy activator deleting `ui-pwa-*` must never match a scoped cache.
+    assert!(!ab_cache.starts_with("ui-pwa-"), "{ab_cache} matched legacy ui-pwa- prefix");
 }
